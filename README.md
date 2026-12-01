@@ -167,9 +167,9 @@ HOST=127.0.0.1
 
 ### Railway Deployment
 
-The root `Dockerfile` is the Railway deployment entry point and starts one Uvicorn process. Configure these service variables:
+The root `Dockerfile` is the Railway deployment entry point and starts one Uvicorn process. Attach a Railway PostgreSQL service and set the application service's `DATABASE_URL` to that database's connection URL (for example, `${{Postgres.DATABASE_URL}}`). The application now refuses to start on Railway when `DATABASE_URL` is missing rather than silently storing accounts in the disposable container filesystem. Configure these service variables:
 
-- `DATABASE_URL`: Railway PostgreSQL connection URL is recommended. SQLite requires a persistent volume mounted at `/app/data`.
+- `DATABASE_URL`: Railway PostgreSQL connection URL. Locally, omitting this variable continues to use `data/result_ai.db`; SQLite on Railway is only suitable when its database file is on a persistent volume.
 - `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: set independent, long random secrets; do not use the development defaults shown by the application.
 - `PORT`: supplied by Railway and consumed by the Docker command.
 - `VITE_FEEDBACK_API_URL`: optional; only needed to forward feedback to the configured Apps Script endpoint.
