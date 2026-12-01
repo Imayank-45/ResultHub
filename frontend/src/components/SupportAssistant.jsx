@@ -827,6 +827,10 @@ export default function SupportAssistant({ jobState }) {
   });
 
   const currentJobState = liveJobState || jobState;
+  const isJobQueued = currentJobState?.status === 'queued';
+  const isJobProcessing = currentJobState?.status === 'running'
+    || currentJobState?.status === 'resumed'
+    || currentJobState?.status === 'starting';
 
   return (
     <>
@@ -977,7 +981,7 @@ export default function SupportAssistant({ jobState }) {
           )}
 
           {/* ACTIVE SCRAPE GLOW DOT */}
-          {currentJobState?.status === 'running' && !isOpen && (
+          {(isJobProcessing || isJobQueued) && !isOpen && (
             <span
               style={{
                 position: 'absolute',
@@ -986,10 +990,10 @@ export default function SupportAssistant({ jobState }) {
                 width: '14px',
                 height: '14px',
                 borderRadius: '50%',
-                background: '#22C55E',
+                background: isJobQueued ? '#38BDF8' : '#22C55E',
                 border: '2px solid #0F172A',
-                boxShadow: '0 0 8px #22C55E',
-                animation: 'pulse 1.2s infinite'
+                boxShadow: `0 0 8px ${isJobQueued ? '#38BDF8' : '#22C55E'}`,
+                animation: isJobProcessing ? 'pulse 1.2s infinite' : 'none'
               }}
             />
           )}
@@ -1398,8 +1402,10 @@ export default function SupportAssistant({ jobState }) {
                 style={{
                   padding: '10px 14px',
                   background:
-                    currentJobState.status === 'running' || currentJobState.status === 'resumed'
+                    isJobProcessing
                       ? 'rgba(34, 197, 94, 0.16)'
+                      : isJobQueued
+                      ? 'rgba(56, 189, 248, 0.16)'
                       : currentJobState.status === 'completed'
                       ? 'rgba(99, 102, 241, 0.18)'
                       : 'rgba(239, 68, 68, 0.16)',
@@ -1419,13 +1425,15 @@ export default function SupportAssistant({ jobState }) {
                         height: '8px',
                         borderRadius: '50%',
                         background:
-                          currentJobState.status === 'running' || currentJobState.status === 'resumed'
+                          isJobProcessing
                             ? '#22C55E'
+                            : isJobQueued
+                            ? '#38BDF8'
                             : currentJobState.status === 'completed'
                             ? '#6366F1'
                             : '#EF4444',
                         boxShadow: '0 0 8px currentColor',
-                        animation: (currentJobState.status === 'running' || currentJobState.status === 'resumed') ? 'pulse 1.2s infinite' : 'none'
+                        animation: isJobProcessing ? 'pulse 1.2s infinite' : 'none'
                       }}
                     />
                     <span style={{ fontWeight: '800' }}>

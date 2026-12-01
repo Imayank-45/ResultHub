@@ -124,6 +124,46 @@ class ScrapeJob(Base):
     user = relationship("User")
 
 
+class ReportUpload(Base):
+    __tablename__ = "report_uploads"
+    __table_args__ = (
+        Index("ix_report_uploads_user_created", "user_id", "created_at"),
+    )
+
+    upload_id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    original_filename = Column(String(255), nullable=False)
+    stored_path = Column(String(1000), nullable=False)
+    file_size_bytes = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    user = relationship("User")
+
+
+class ReportJob(Base):
+    __tablename__ = "report_jobs"
+    __table_args__ = (
+        Index("ix_report_jobs_user_created", "user_id", "created_at"),
+        Index("ix_report_jobs_user_status", "user_id", "status"),
+    )
+
+    report_id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    upload_id = Column(String(64), ForeignKey("report_uploads.upload_id", ondelete="SET NULL"), nullable=True, index=True)
+    compare_upload_id = Column(String(64), ForeignKey("report_uploads.upload_id", ondelete="SET NULL"), nullable=True, index=True)
+    source_scrape_job_id = Column(String(64), nullable=True, index=True)
+    compare_scrape_job_id = Column(String(64), nullable=True, index=True)
+    source_filename = Column(String(255), nullable=False)
+    status = Column(String(30), nullable=False, index=True)
+    report_type = Column(String(30), nullable=False, default="quick")
+    output_path = Column(String(1000), nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    user = relationship("User")
+
+
 class FileConversionHistory(Base):
     __tablename__ = "file_conversion_histories"
 

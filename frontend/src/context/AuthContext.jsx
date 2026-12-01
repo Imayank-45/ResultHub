@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { clearTabAuthData, loadTabAuthData, saveTabAuthData, updateTabAuthUser } from '../utils/authStorage.js';
 
 const isDev = window.location.port === '5173';
 const host = isDev ? '127.0.0.1:8000' : window.location.host;
@@ -9,18 +10,10 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const authEpochRef = useRef(0);
   const refreshAuthTokenRef = useRef(null);
-  const [token, setToken] = useState(() => {
-    return localStorage.getItem('access_token') || sessionStorage.getItem('access_token') || null;
-  });
-
-  const [refreshToken, setRefreshToken] = useState(() => {
-    return localStorage.getItem('refresh_token') || sessionStorage.getItem('refresh_token') || null;
-  });
-
-  const [user, setUser] = useState(() => {
-    const savedUser = localStorage.getItem('user_data') || sessionStorage.getItem('user_data');
-    return savedUser ? JSON.parse(savedUser) : null;
-  });
+  const [initialAuth] = useState(() => loadTabAuthData());
+  const [token, setToken] = useState(initialAuth?.accessToken ?? null);
+  const [refreshToken, setRefreshToken] = useState(initialAuth?.refreshToken ?? null);
+  const [user, setUser] = useState(initialAuth?.user ?? null);
 
   const [loading, setLoading] = useState(true);
   const [showExpiryModal, setShowExpiryModal] = useState(false);
@@ -28,18 +21,7 @@ export const AuthProvider = ({ children }) => {
   // Storage selection helper based on rememberMe flag
   const saveAuthData = (accessToken, refToken, userData, rememberMe, preserveAuthEpoch = false) => {
     if (!preserveAuthEpoch) authEpochRef.current += 1;
-    const storage = rememberMe ? localStorage : sessionStorage;
-    // Clear both first to avoid duplicates
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    localStorage.removeItem('user_data');
-    sessionStorage.removeItem('access_token');
-    sessionStorage.removeItem('refresh_token');
-    sessionStorage.removeItem('user_data');
-
-    storage.setItem('access_token', accessToken);
-    storage.setItem('refresh_token', refToken);
-    storage.setItem('user_data', JSON.stringify(userData));
+    saveTabAuthData({ accessToken, refreshToken: refToken, user: userData, rememberMe });
 
     setToken(accessToken);
     setRefreshToken(refToken);
@@ -48,12 +30,7 @@ export const AuthProvider = ({ children }) => {
 
   const clearAuthData = useCallback(() => {
     authEpochRef.current += 1;
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    localStorage.removeItem('user_data');
-    sessionStorage.removeItem('access_token');
-    sessionStorage.removeItem('refresh_token');
-    sessionStorage.removeItem('user_data');
+    clearTabAuthData();
 
     setToken(null);
     setRefreshToken(null);
@@ -64,7 +41,7 @@ export const AuthProvider = ({ children }) => {
   // Authenticated fetch wrapper
   const authFetch = useCallback(async (url, options = {}) => {
     const requestEpoch = authEpochRef.current;
-    const activeToken = token || localStorage.getItem('access_token') || sessionStorage.getItem('access_token');
+    const activeToken = token || loadTabAuthData()?.accessToken;
     
     const headers = {
       ...(options.headers || {}),
@@ -81,7 +58,7 @@ export const AuthProvider = ({ children }) => {
       if (requestEpoch !== authEpochRef.current) return response;
       console.log("Access token expired. Attempting refresh...");
       const refreshed = await refreshAuthTokenRef.current?.(requestEpoch);
-      const storedToken = localStorage.getItem('access_token') || sessionStorage.getItem('access_token');
+      const storedToken = loadTabAuthData()?.accessToken;
       if (refreshed && refreshed.access_token && authEpochRef.current === requestEpoch && storedToken === refreshed.access_token) {
         headers['Authorization'] = `Bearer ${refreshed.access_token}`;
         response = await fetch(url, { ...options, headers });
@@ -198,7 +175,7 @@ export const AuthProvider = ({ children }) => {
   // Logout handler
   const logout = async () => {
     const accessToken = token;
-    const refToken = refreshToken || localStorage.getItem('refresh_token') || sessionStorage.getItem('refresh_token');
+    const refToken = refreshToken || loadTabAuthData()?.refreshToken;
     clearAuthData();
     if (!accessToken) return;
     try {
@@ -242,9 +219,7 @@ export const AuthProvider = ({ children }) => {
       if (user) {
         const updated = { ...user, email_verified: true };
         setUser(updated);
-        const isRemembered = !!localStorage.getItem('user_data');
-        const storage = isRemembered ? localStorage : sessionStorage;
-        storage.setItem('user_data', JSON.stringify(updated));
+        updateTabAuthUser(updated);
       }
       return { success: true, message: data.message };
     } catch (err) {
@@ -331,7 +306,8 @@ export const AuthProvider = ({ children }) => {
   // Refresh token handler
   const refreshAuthToken = async (expectedEpoch = authEpochRef.current) => {
     if (expectedEpoch !== authEpochRef.current) return null;
-    const refToken = refreshToken || localStorage.getItem('refresh_token') || sessionStorage.getItem('refresh_token');
+    const currentAuth = loadTabAuthData();
+    const refToken = refreshToken || currentAuth?.refreshToken;
     if (!refToken) return null;
 
     try {
@@ -347,8 +323,7 @@ export const AuthProvider = ({ children }) => {
       }
       if (expectedEpoch !== authEpochRef.current) return null;
 
-      const isRemembered = !!localStorage.getItem('refresh_token');
-      saveAuthData(data.access_token, data.refresh_token, data.user, isRemembered, true);
+      saveAuthData(data.access_token, data.refresh_token, data.user, currentAuth?.rememberMe ?? false, true);
       setShowExpiryModal(false);
       return data;
     } catch (err) {
@@ -363,7 +338,7 @@ export const AuthProvider = ({ children }) => {
   useEffect(() => {
     const initAuth = async () => {
       const requestEpoch = authEpochRef.current;
-      const activeToken = localStorage.getItem('access_token') || sessionStorage.getItem('access_token');
+      const activeToken = token || loadTabAuthData()?.accessToken;
       if (activeToken) {
         try {
           const res = await authFetch(`${API_BASE}/auth/me`);
@@ -383,7 +358,7 @@ export const AuthProvider = ({ children }) => {
     };
 
     initAuth();
-  }, [authFetch, clearAuthData]);
+  }, [authFetch, clearAuthData, token]);
 
   // Update profile handler
   const updateProfile = async (profileData) => {
@@ -396,9 +371,7 @@ export const AuthProvider = ({ children }) => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to update profile');
       setUser(data);
-      const isRemembered = !!localStorage.getItem('user_data');
-      const storage = isRemembered ? localStorage : sessionStorage;
-      storage.setItem('user_data', JSON.stringify(data));
+      updateTabAuthUser(data);
       return { success: true, user: data };
     } catch (err) {
       return { success: false, error: err.message };
@@ -459,4 +432,3 @@ export const useAuth = () => {
   }
   return context;
 };
-

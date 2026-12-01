@@ -618,6 +618,8 @@ def auto_start_scraper_job(prefix: str, start_roll: int, end_roll: int, user_id:
             headless=True
         )
         return True, f"Started extraction job for rolls {start_roll} to {end_roll}.", runner
+    except HTTPException as exc:
+        return False, str(exc.detail), None
     except Exception:
         print("[SupportAssistant] Scrape job could not be started.")
         return False, "Could not start scraping job due to an internal error.", None
@@ -645,17 +647,28 @@ def execute_start_extraction(entities: Dict[str, Any], user_id: int) -> Dict[str
 
     if success_flag and runner_obj:
         total_students = end - start + 1
-        reply = (
-            f"🚀 **Scraping Job Started Successfully**\n\n"
-            f"A real background extraction job has been initialized:\n"
-            f"- **Job ID**: `{runner_obj.job_id}`\n"
-            f"- **Prefix**: `{prefix}`\n"
-            f"- **Roll Range**: `{start}` to `{end}` (**{total_students}** students)\n"
-            f"- **Program / Sem**: `{program}` / Sem `{sem or 'All'}`\n\n"
-            f"⚡ **Real-Time Synchronization Active**:\n"
-            f"- Extracted records, progress %, current roll, CAPTCHA mode, and live logs are streaming live on your dashboard and live job banner above.\n"
-            f"- The final Excel spreadsheet will be generated automatically upon completion."
-        )
+        if runner_obj.status == "queued":
+            reply = (
+                f"⏳ **Scraping Job Queued**\n\n"
+                f"This job is waiting for an available browser slot:\n"
+                f"- **Job ID**: `{runner_obj.job_id}`\n"
+                f"- **Prefix**: `{prefix}`\n"
+                f"- **Roll Range**: `{start}` to `{end}` (**{total_students}** students)\n"
+                f"- **Program / Sem**: `{program}` / Sem `{sem or 'All'}`\n\n"
+                f"You can stop this job while it is queued. Live progress will appear when extraction starts."
+            )
+        else:
+            reply = (
+                f"🚀 **Scraping Job Started Successfully**\n\n"
+                f"A real background extraction job has been initialized:\n"
+                f"- **Job ID**: `{runner_obj.job_id}`\n"
+                f"- **Prefix**: `{prefix}`\n"
+                f"- **Roll Range**: `{start}` to `{end}` (**{total_students}** students)\n"
+                f"- **Program / Sem**: `{program}` / Sem `{sem or 'All'}`\n\n"
+                f"⚡ **Real-Time Synchronization Active**:\n"
+                f"- Extracted records, progress %, current roll, CAPTCHA mode, and live logs are streaming live on your dashboard and live job banner above.\n"
+                f"- The final Excel spreadsheet will be generated automatically upon completion."
+            )
         return {
             "reply": reply,
             "job_id": runner_obj.job_id,
@@ -682,11 +695,11 @@ def execute_cancel_job(user_id: int) -> Dict[str, Any]:
         with server_mod.runner_lock:
             runner = next((
                 candidate for candidate in server_mod.scrape_runners.values()
-                if candidate.user_id == user_id and candidate.status in ["running", "resumed", "starting", "paused"]
+                if candidate.user_id == user_id and candidate.status in ["queued", "running", "resumed", "starting", "paused"]
             ), None)
-            if runner:
-                job_id = runner.job_id
-                runner.cancel()
+            job_id = runner.job_id if runner else None
+        if job_id:
+            runner = server_mod.cancel_user_scrape_job(user_id, job_id)
         if runner:
             reply = (
                 f"⏹️ **Scraping Job Cancelled**\n\n"

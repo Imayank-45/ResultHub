@@ -103,6 +103,25 @@ scrape_runners: Dict[str, 'ScrapeJobRunner'] = {}
 background_tasks = set()
 _current_job_runner = contextvars.ContextVar("current_job_runner", default=None)
 
+
+def _positive_int_setting(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer.") from exc
+    if parsed < 1:
+        raise RuntimeError(f"{name} must be a positive integer.")
+    return parsed
+
+
+MAX_CONCURRENT_SCRAPE_JOBS = _positive_int_setting("MAX_CONCURRENT_SCRAPE_JOBS", 2)
+MAX_CONCURRENT_SCRAPE_JOBS_PER_USER = _positive_int_setting("MAX_CONCURRENT_SCRAPE_JOBS_PER_USER", 1)
+MAX_QUEUED_SCRAPE_JOBS = _positive_int_setting("MAX_QUEUED_SCRAPE_JOBS", 20)
+MAX_QUEUED_SCRAPE_JOBS_PER_USER = _positive_int_setting("MAX_QUEUED_SCRAPE_JOBS_PER_USER", 5)
+ACTIVE_SCRAPE_STATUSES = {"starting", "running", "resumed"}
+
+
 class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[WebSocket, tuple[int, Optional[str]]] = {}
@@ -127,45 +146,26 @@ manager = ConnectionManager()
 
 # WebLogger captures standard output and streams it to the web UI
 class WebLogger(io.TextIOBase):
-    def __init__(self, original_stdout, log_callback):
+    def __init__(self, original_stdout):
         self.original_stdout = original_stdout
-        self.log_callback = log_callback
-        self._line_buffer = ""
 
     def write(self, s):
         self.original_stdout.write(s)
         self.original_stdout.flush()
-        self._line_buffer += s
-        if "\n" in self._line_buffer:
-            lines = self._line_buffer.split("\n")
-            for line in lines[:-1]:
-                clean_line = line.strip()
-                if clean_line:
-                    self.log_callback(clean_line)
-            self._line_buffer = lines[-1]
+        runner = _current_job_runner.get()
+        if runner is not None:
+            runner.write_log_fragment(s)
         return len(s)
 
     def flush(self):
         self.original_stdout.flush()
-
-def log_callback(line: str):
-    runner = _current_job_runner.get()
-    if runner:
-        runner.logs.append(line)
-        # Only keep last 500 logs to conserve memory
-        if len(runner.logs) > 500:
-            runner.logs.pop(0)
-        if runner.user_id is not None:
-            update_queue.put({
-                "type": "log",
-                "user_id": runner.user_id,
-                "job_id": runner.job_id,
-                "message": line
-            })
+        runner = _current_job_runner.get()
+        if runner is not None:
+            runner.flush_log_buffer()
 
 # Redirect sys.stdout to our custom logger
 original_stdout = sys.stdout
-sys.stdout = WebLogger(original_stdout, log_callback)
+sys.stdout = WebLogger(original_stdout)
 
 class ScrapeJobRunner:
     def __init__(self, prefix: str, start: int, end: int, pad: int, sem: Optional[str], program: str,
@@ -183,18 +183,21 @@ class ScrapeJobRunner:
         self.headless = headless
         self.user_id = user_id
         self.job_id = job_id or f"JOB-{uuid.uuid4().hex}"
+        self._log_identity = (user_id, self.job_id)
         self.continue_mode = continue_mode
         self.import_file_path = import_file_path
         self.selected_fields = selected_fields
 
         self.start_time = time.time()
-        self.status = "running"
+        self.status = "queued"
         self.total = end - start + 1
         self.processed = 0
         self.current_roll = start
         # Pre-load existing records when continuing from an imported Excel
         self.records = list(preloaded_records) if preloaded_records else []
         self.logs = []
+        self._log_buffer = ""
+        self._log_lock = threading.Lock()
         self.pass_count = 0
         self.fail_count = 0
         self.not_found_count = 0
@@ -211,9 +214,41 @@ class ScrapeJobRunner:
         self._scraper = None
         self._thread = None
 
+    def write_log_fragment(self, fragment: str):
+        """Buffer only this job's writes and stamp events before they leave the runner."""
+        with self._log_lock:
+            self._log_buffer += fragment
+            lines = self._log_buffer.split("\n")
+            self._log_buffer = lines.pop()
+            for line in lines:
+                self._emit_log(line)
+
+    def flush_log_buffer(self):
+        with self._log_lock:
+            if self._log_buffer:
+                self._emit_log(self._log_buffer)
+                self._log_buffer = ""
+
+    def _emit_log(self, line: str):
+        clean_line = line.strip()
+        if not clean_line:
+            return
+        self.logs.append(clean_line)
+        if len(self.logs) > 500:
+            self.logs.pop(0)
+        owner_id, job_id = self._log_identity
+        if owner_id is not None:
+            update_queue.put({
+                "type": "log",
+                "user_id": owner_id,
+                "job_id": job_id,
+                "message": clean_line
+            })
+
     def start_job(self):
         self.status = "running"
-        self._thread = threading.Thread(target=self._run)
+        self._persist_status()
+        self._thread = threading.Thread(target=self._run, name=f"scrape-{self.job_id}", daemon=True)
         self._thread.start()
 
     def pause(self):
@@ -225,14 +260,20 @@ class ScrapeJobRunner:
         if self.status != "paused":
             return
         self._pause_requested = False
-        self.status = "resumed"
-        print(f"[System] Resuming bulk fetch from roll number {self.current_roll}...")
+        self.status = "queued"
+        print(f"[System] Scrape job queued to resume from roll number {self.current_roll}...")
         self.notify_progress()
-        self._thread = threading.Thread(target=self._run)
-        self._thread.start()
 
     def cancel(self):
         self._cancel_requested = True
+        if self.status == "queued":
+            import time
+            self.status = "cancelled"
+            self.end_time = time.time()
+            self.processing_time_seconds = int(self.end_time - self.start_time)
+            self.notify_progress()
+            self._persist_history()
+            return
         print("[System] Cancellation requested. Stopping scraper safely...")
         self.status = "cancelled"
         self.notify_progress()
@@ -265,6 +306,53 @@ class ScrapeJobRunner:
         except Exception as exc:
             db.rollback()
             print("[System] Job status persistence warning.")
+        finally:
+            db.close()
+
+    def _persist_history(self):
+        import time
+
+        db = SessionLocal()
+        try:
+            duration = int(time.time() - self.start_time)
+            history = db.query(ScrapeJobHistory).filter(
+                ScrapeJobHistory.job_id == self.job_id,
+                ScrapeJobHistory.user_id == self.user_id
+            ).first()
+            if not history:
+                history = ScrapeJobHistory(
+                    job_id=self.job_id,
+                    user_id=self.user_id,
+                    prefix=self.prefix,
+                    start_roll=self.start,
+                    end_roll=self.end,
+                    pad=self.pad,
+                    sem=self.sem,
+                    program=self.program,
+                    total_students=self.total,
+                    processed_students=self.processed,
+                    passed_count=self.pass_count,
+                    failed_count=self.fail_count,
+                    not_found_count=self.not_found_count,
+                    error_count=self.error_count,
+                    processing_time_seconds=duration,
+                    status=self.status,
+                    excel_file_path=self.excel_file_path
+                )
+                db.add(history)
+            else:
+                history.processed_students = self.processed
+                history.passed_count = self.pass_count
+                history.failed_count = self.fail_count
+                history.not_found_count = self.not_found_count
+                history.error_count = self.error_count
+                history.processing_time_seconds = duration
+                history.status = self.status
+                history.excel_file_path = self.excel_file_path
+            db.commit()
+        except Exception:
+            db.rollback()
+            print("[System] Scrape history persistence warning.")
         finally:
             db.close()
 
@@ -410,54 +498,59 @@ class ScrapeJobRunner:
             self.notify_progress()
             self._persist_status()
             
-            # Save or update job history record in SQLite database
-            try:
-                db = SessionLocal()
-                duration = int(time.time() - self.start_time)
-                history = db.query(ScrapeJobHistory).filter(
-                    ScrapeJobHistory.job_id == self.job_id,
-                    ScrapeJobHistory.user_id == self.user_id
-                ).first()
-                if not history:
-                    history = ScrapeJobHistory(
-                        job_id=self.job_id,
-                        user_id=self.user_id,
-                        prefix=self.prefix,
-                        start_roll=self.start,
-                        end_roll=self.end,
-                        pad=self.pad,
-                        sem=self.sem,
-                        program=self.program,
-                        total_students=self.total,
-                        processed_students=self.processed,
-                        passed_count=self.pass_count,
-                        failed_count=self.fail_count,
-                        not_found_count=self.not_found_count,
-                        error_count=self.error_count,
-                        processing_time_seconds=duration,
-                        status=self.status,
-                        excel_file_path=self.excel_file_path
-                    )
-                    db.add(history)
-                else:
-                    history.processed_students = self.processed
-                    history.passed_count = self.pass_count
-                    history.failed_count = self.fail_count
-                    history.not_found_count = self.not_found_count
-                    history.error_count = self.error_count
-                    history.processing_time_seconds = duration
-                    history.status = self.status
-                    history.excel_file_path = self.excel_file_path
-                db.commit()
-                db.close()
-                print(f"[System] Scrape job history saved to database (Job ID: {self.job_id}).")
-            except Exception as db_err:
-                print("[System] Scrape history persistence warning.")
+            self._persist_history()
 
             if self.status in ["completed", "cancelled", "failed"]:
                 with runner_lock:
                     scrape_runners.pop(self.job_id, None)
+                    _schedule_queued_jobs_locked()
+            else:
+                with runner_lock:
+                    _schedule_queued_jobs_locked()
+            self.flush_log_buffer()
             _current_job_runner.reset(context_token)
+
+
+def _schedule_queued_jobs_locked() -> None:
+    active_by_user: Dict[int, int] = {}
+    for runner in scrape_runners.values():
+        if runner.status in ACTIVE_SCRAPE_STATUSES and runner.user_id is not None:
+            active_by_user[runner.user_id] = active_by_user.get(runner.user_id, 0) + 1
+    active_count = sum(active_by_user.values())
+    for runner in list(scrape_runners.values()):
+        if active_count >= MAX_CONCURRENT_SCRAPE_JOBS:
+            break
+        if runner.status != "queued":
+            continue
+        if (
+            runner.user_id is not None
+            and active_by_user.get(runner.user_id, 0) >= MAX_CONCURRENT_SCRAPE_JOBS_PER_USER
+        ):
+            continue
+        try:
+            runner.start_job()
+            active_count += 1
+            if runner.user_id is not None:
+                active_by_user[runner.user_id] = active_by_user.get(runner.user_id, 0) + 1
+        except Exception:
+            runner.status = "failed"
+            runner._persist_status()
+            runner._persist_history()
+            scrape_runners.pop(runner.job_id, None)
+            print("[System] Scrape job could not be started.")
+
+
+def cancel_user_scrape_job(user_id: int, job_id: str) -> Optional[ScrapeJobRunner]:
+    with runner_lock:
+        runner = scrape_runners.get(job_id)
+        if not runner or runner.user_id != user_id:
+            return None
+        was_queued = runner.status == "queued"
+        runner.cancel()
+        if was_queued:
+            scrape_runners.pop(job_id, None)
+            _schedule_queued_jobs_locked()
+        return runner
 
 
 def user_job_directory(user_id: int, job_id: Optional[str] = None) -> str:
@@ -526,24 +619,100 @@ def get_user_job_status(user_id: int, job_id: Optional[str] = None) -> dict:
 
 def start_user_scrape_job(user_id: int, **runner_args) -> tuple[ScrapeJobRunner, dict]:
     runner = ScrapeJobRunner(user_id=user_id, job_id=f"JOB-{uuid.uuid4().hex}", **runner_args)
-    status = runner.get_status_dict()
+    with runner_lock:
+        queued_jobs = [
+            item for item in scrape_runners.values()
+            if item.status == "queued"
+        ]
+        user_queued_count = sum(item.user_id == user_id for item in queued_jobs)
+        if len(queued_jobs) >= MAX_QUEUED_SCRAPE_JOBS or user_queued_count >= MAX_QUEUED_SCRAPE_JOBS_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail="Scrape queue capacity reached. Wait for a job to start or cancel a queued job."
+            )
+        db = SessionLocal()
+        try:
+            db.add(ScrapeJob(
+                job_id=runner.job_id,
+                user_id=user_id,
+                status=runner.status,
+                status_json=json.dumps(runner.get_status_dict(), ensure_ascii=False),
+                excel_file_path=runner.excel_file_path
+            ))
+            db.commit()
+        finally:
+            db.close()
+        scrape_runners[runner.job_id] = runner
+        _schedule_queued_jobs_locked()
+    return runner, runner.get_status_dict()
+
+
+def mark_interrupted_scrape_jobs_failed() -> None:
+    import time
+
+    interrupted_statuses = ["queued", "starting", "running", "resumed", "paused"]
+
+    def status_int(status: dict, key: str, default: int = 0) -> int:
+        try:
+            return int(status.get(key, default))
+        except (TypeError, ValueError):
+            print("[System] Interrupted scrape metadata was incomplete; using safe history defaults.")
+            return default
+
     db = SessionLocal()
     try:
-        db.add(ScrapeJob(
-            job_id=runner.job_id,
-            user_id=user_id,
-            status=runner.status,
-            status_json=json.dumps(status, ensure_ascii=False),
-            excel_file_path=runner.excel_file_path
-        ))
+        jobs = db.query(ScrapeJob).filter(ScrapeJob.status.in_(interrupted_statuses)).all()
+        for job in jobs:
+            try:
+                status = json.loads(job.status_json)
+                if not isinstance(status, dict):
+                    status = {}
+            except (TypeError, json.JSONDecodeError):
+                status = {}
+                print("[System] Interrupted scrape status was malformed; marking the job failed.")
+
+            now = time.time()
+            status.update({
+                "status": "failed",
+                "current_enrollment": "",
+                "end_time": now,
+                "failure_reason": "The server restarted before this scrape job completed.",
+            })
+            job.status = "failed"
+            job.status_json = json.dumps(status, ensure_ascii=False)
+
+            history = db.query(ScrapeJobHistory).filter(
+                ScrapeJobHistory.job_id == job.job_id,
+                ScrapeJobHistory.user_id == job.user_id
+            ).first()
+            if history:
+                history.status = "failed"
+            else:
+                db.add(ScrapeJobHistory(
+                    job_id=job.job_id,
+                    user_id=job.user_id,
+                    prefix=str(status.get("prefix") or ""),
+                    start_roll=status_int(status, "start"),
+                    end_roll=status_int(status, "end"),
+                    pad=status_int(status, "pad", 2),
+                    sem=status.get("sem"),
+                    program=str(status.get("program") or "B.Tech."),
+                    total_students=status_int(status, "total"),
+                    processed_students=status_int(status, "processed"),
+                    passed_count=status_int(status, "pass_count"),
+                    failed_count=status_int(status, "fail_count"),
+                    not_found_count=status_int(status, "not_found_count"),
+                    error_count=status_int(status, "error_count"),
+                    processing_time_seconds=status_int(status, "processing_time_seconds"),
+                    status="failed",
+                    excel_file_path=job.excel_file_path,
+                ))
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
-
-    with runner_lock:
-        scrape_runners[runner.job_id] = runner
-        runner.start_job()
-    return runner, runner.get_status_dict()
 
 
 # API Schemas
@@ -726,7 +895,8 @@ def start_scraping_job(req: StartJobRequest, current_user: User = Depends(get_cu
         headless=req.headless,
         selected_fields=req.selected_fields
     )
-    return {"message": "Scraping job started successfully.", "job": status}
+    message = "Scraping job queued." if status["status"] == "queued" else "Scraping job started successfully."
+    return {"message": message, "job": status}
 
 
 @app.post("/api/scrape/custom_export")
@@ -901,16 +1071,15 @@ def continue_scraping_job(req: ContinueJobRequest, current_user: User = Depends(
         preloaded_records=req.preloaded_records,
         selected_fields=req.selected_fields
     )
-    return {"message": "Continue-extraction job started.", "job": status}
+    message = "Continue-extraction job queued." if status["status"] == "queued" else "Continue-extraction job started."
+    return {"message": message, "job": status}
 
 
 @app.post("/api/scrape/cancel")
 def cancel_scraping_job(job_id: str, current_user: User = Depends(get_current_user)):
-    with runner_lock:
-        runner = scrape_runners.get(job_id)
-        if not runner or runner.user_id != current_user.id:
-            raise HTTPException(status_code=404, detail="Scrape job not found.")
-        runner.cancel()
+    runner = cancel_user_scrape_job(current_user.id, job_id)
+    if not runner:
+        raise HTTPException(status_code=404, detail="Scrape job not found.")
     return {"message": "Job cancellation triggered."}
 
 
@@ -920,6 +1089,8 @@ def pause_scraping_job(job_id: str, current_user: User = Depends(get_current_use
         runner = scrape_runners.get(job_id)
         if not runner or runner.user_id != current_user.id:
             raise HTTPException(status_code=404, detail="Scrape job not found.")
+        if runner.status == "queued":
+            raise HTTPException(status_code=409, detail="A queued job cannot be paused.")
         runner.pause()
         return {"message": "Job pause requested.", "job": runner.get_status_dict()}
 
@@ -933,6 +1104,7 @@ def resume_scraping_job(job_id: str, current_user: User = Depends(get_current_us
         if runner.status != "paused":
             raise HTTPException(status_code=400, detail="Scrape job is not currently paused.")
         runner.resume()
+        _schedule_queued_jobs_locked()
         return {"message": "Job resumed.", "job": runner.get_status_dict()}
 
 
@@ -952,7 +1124,7 @@ def reset_scraping_job(job_id: Optional[str] = None, current_user: User = Depend
             runner = scrape_runners.get(job_id)
             if runner and runner.user_id != current_user.id:
                 raise HTTPException(status_code=404, detail="Scrape job not found.")
-            if runner and runner.status in ["running", "resumed", "starting"]:
+            if runner and runner.status in ACTIVE_SCRAPE_STATUSES | {"queued"}:
                 raise HTTPException(status_code=409, detail="Cannot reset while this job is active. Stop or pause it first.")
             reset_status = idle_job_status()
             reset_status["job_id"] = job_id
@@ -1324,6 +1496,7 @@ async def websocket_endpoint(websocket: WebSocket):
 async def startup_event():
     # Initialize database tables
     Base.metadata.create_all(bind=engine)
+    mark_interrupted_scrape_jobs_failed()
     
 
     # Copy brand logo artifact to frontend folders

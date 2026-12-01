@@ -173,6 +173,9 @@ The root `Dockerfile` is the Railway deployment entry point and starts one Uvico
 - `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: set independent, long random secrets; do not use the development defaults shown by the application.
 - `PORT`: supplied by Railway and consumed by the Docker command.
 - `VITE_FEEDBACK_API_URL`: optional; only needed to forward feedback to the configured Apps Script endpoint.
+- `MAX_CONCURRENT_SCRAPE_JOBS`: maximum simultaneous Chromium jobs per process (default `2`).
+- `MAX_CONCURRENT_SCRAPE_JOBS_PER_USER`: simultaneous jobs per account (default `1`).
+- `MAX_QUEUED_SCRAPE_JOBS` and `MAX_QUEUED_SCRAPE_JOBS_PER_USER`: queued-job limits (defaults `20` and `5`); excess submissions receive HTTP `429`.
 
 Safe rollout order for an existing database:
 
@@ -183,7 +186,7 @@ Safe rollout order for an existing database:
 
 The migration is additive and idempotent. For rollback, redeploy the previous image and leave the new indexes in place; do not delete/recreate the database or generated-data volume.
 
-Railway's proxy must allow WebSocket upgrades on the same public host; HTTPS clients connect with `wss://`. Keep the service at one replica and one Uvicorn worker. Job runners, cancellation controls, the progress queue, and WebSocket connections are process-local; multiple replicas or `--workers` would split job control and event delivery. No Redis is configured or required for the current single-process deployment. Multi-worker scaling requires a shared job queue and event broker first.
+Railway's proxy must allow WebSocket upgrades on the same public host; HTTPS clients connect with `wss://`. Keep the service at one replica and one Uvicorn worker. Job runners, cancellation controls, the bounded scrape scheduler, progress queue, and WebSocket connections are process-local; multiple replicas or `--workers` would split job control and event delivery. The scrape scheduler starts at most two Chromium jobs at a time by default, allows one active job per account, and queues up to 20 pending jobs total (five per account). Queued jobs are persisted as job records, but the queue is not distributed or durable across a process restart; interrupted jobs are marked failed during startup and must be resubmitted. No Redis is required for this single-process deployment. Multi-worker scaling or durable cross-restart scheduling requires a shared task queue and event broker first.
 
 ---
 

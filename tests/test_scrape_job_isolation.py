@@ -1,8 +1,12 @@
 import asyncio
+import io
 import json
+import threading
+import time
 import uuid
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -13,6 +17,55 @@ from backend.db.models import ScrapeJob, ScrapeJobHistory, User
 
 
 client = TestClient(server.app)
+
+
+def test_web_logger_interleaved_partial_writes_stay_with_their_job():
+    logger = server.WebLogger(io.StringIO())
+    runner_a = server.ScrapeJobRunner(
+        prefix="A", start=1, end=1, pad=1, sem=None, program="B.Tech.",
+        user_id=101, job_id="JOB-log-a",
+    )
+    runner_b = server.ScrapeJobRunner(
+        prefix="B", start=1, end=1, pad=1, sem=None, program="B.Tech.",
+        user_id=202, job_id="JOB-log-b",
+    )
+    rendezvous = threading.Barrier(2)
+
+    def write_job_log(runner, label):
+        token = server._current_job_runner.set(runner)
+        try:
+            logger.write(f"{label} partial-")
+            rendezvous.wait(timeout=5)
+            logger.write("complete\n")
+            logger.write(f"{label} trailing")
+            runner.flush_log_buffer()
+        finally:
+            server._current_job_runner.reset(token)
+
+    threads = [
+        threading.Thread(target=write_job_log, args=(runner_a, "USER-A")),
+        threading.Thread(target=write_job_log, args=(runner_b, "USER-B")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    events = []
+    while not server.update_queue.empty():
+        event = server.update_queue.get_nowait()
+        if event.get("job_id") in {runner_a.job_id, runner_b.job_id}:
+            events.append(event)
+
+    assert {(event["user_id"], event["job_id"], event["message"]) for event in events} == {
+        (101, runner_a.job_id, "USER-A partial-complete"),
+        (101, runner_a.job_id, "USER-A trailing"),
+        (202, runner_b.job_id, "USER-B partial-complete"),
+        (202, runner_b.job_id, "USER-B trailing"),
+    }
+    assert runner_a.logs == ["USER-A partial-complete", "USER-A trailing"]
+    assert runner_b.logs == ["USER-B partial-complete", "USER-B trailing"]
 
 
 @pytest.fixture
@@ -153,7 +206,11 @@ def test_foreign_user_cannot_cancel_or_clear_owner_history(users):
 
 
 def test_two_users_can_start_independent_jobs(users, monkeypatch):
-    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", lambda self: None)
+    def mark_started(runner):
+        runner.status = "running"
+        runner._persist_status()
+
+    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", mark_started)
     request = {"prefix": "TEST", "start": 1, "end": 1}
     response_a = client.post("/api/scrape/start", json=request, headers=users["a_headers"])
     response_b = client.post("/api/scrape/start", json=request, headers=users["b_headers"])
@@ -168,7 +225,152 @@ def test_two_users_can_start_independent_jobs(users, monkeypatch):
     row_b = db.query(ScrapeJob).filter(ScrapeJob.job_id == job_b).first()
     assert row_a.user_id == users["a_id"]
     assert row_b.user_id == users["b_id"]
+    assert row_a.status == "running"
+    assert row_b.status == "running"
     db.close()
+
+
+def test_scrape_queue_caps_browsers_and_starts_queued_users_fairly(users, monkeypatch):
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS", 2)
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS_PER_USER", 1)
+    started = []
+
+    def mark_started(runner):
+        runner.status = "running"
+        started.append(runner.job_id)
+
+    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", mark_started)
+    options = dict(prefix="TEST", start=1, end=1, pad=2, sem=None, program="B.Tech.")
+    first_a, first_a_status = server.start_user_scrape_job(users["a_id"], **options)
+    second_a, second_a_status = server.start_user_scrape_job(users["a_id"], **options)
+    first_b, first_b_status = server.start_user_scrape_job(users["b_id"], **options)
+
+    assert first_a_status["status"] == "running"
+    assert second_a_status["status"] == "queued"
+    assert first_b_status["status"] == "running"
+    assert started == [first_a.job_id, first_b.job_id]
+
+    with server.runner_lock:
+        first_a.status = "completed"
+        server.scrape_runners.pop(first_a.job_id)
+        server._schedule_queued_jobs_locked()
+
+    assert second_a.status == "running"
+    assert first_b.status == "running"
+    assert started == [first_a.job_id, first_b.job_id, second_a.job_id]
+
+
+def test_queued_job_cancel_only_releases_its_own_queue_slot(users, monkeypatch):
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS", 1)
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS_PER_USER", 1)
+    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", lambda runner: setattr(runner, "status", "running"))
+    options = dict(prefix="TEST", start=1, end=1, pad=2, sem=None, program="B.Tech.")
+
+    active, _ = server.start_user_scrape_job(users["a_id"], **options)
+    queued, queued_status = server.start_user_scrape_job(users["b_id"], **options)
+    assert queued_status["status"] == "queued"
+
+    cancelled = server.cancel_user_scrape_job(users["b_id"], queued.job_id)
+
+    assert cancelled is queued
+    assert queued.status == "cancelled"
+    assert active.status == "running"
+    with server.runner_lock:
+        assert queued.job_id not in server.scrape_runners
+        assert server.scrape_runners[active.job_id] is active
+
+
+def test_scrape_queue_rejects_submissions_after_configured_pending_limit(users, monkeypatch):
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS", 1)
+    monkeypatch.setattr(server, "MAX_CONCURRENT_SCRAPE_JOBS_PER_USER", 1)
+    monkeypatch.setattr(server, "MAX_QUEUED_SCRAPE_JOBS_PER_USER", 1)
+    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", lambda runner: setattr(runner, "status", "running"))
+    options = dict(prefix="TEST", start=1, end=1, pad=2, sem=None, program="B.Tech.")
+
+    server.start_user_scrape_job(users["a_id"], **options)
+    server.start_user_scrape_job(users["a_id"], **options)
+
+    with pytest.raises(HTTPException) as error:
+        server.start_user_scrape_job(users["a_id"], **options)
+    assert error.value.status_code == 429
+
+
+def test_concurrent_delayed_jobs_keep_logs_and_failure_states_independent(users, monkeypatch):
+    rendezvous = threading.Barrier(2)
+    thread_lock = threading.Lock()
+    threads = []
+
+    def delayed_start(runner):
+        runner.status = "running"
+        runner._persist_status()
+
+        def execute():
+            context_token = server._current_job_runner.set(runner)
+            try:
+                rendezvous.wait(timeout=5)
+                time.sleep(0.05)
+                runner._emit_log(f"private-user-{runner.user_id}")
+                runner.records.append({"enrollment": f"USER{runner.user_id}"})
+                runner.status = "failed" if runner.user_id == users["a_id"] else "completed"
+                runner.notify_progress()
+                runner._persist_history()
+            finally:
+                with server.runner_lock:
+                    server.scrape_runners.pop(runner.job_id, None)
+                    server._schedule_queued_jobs_locked()
+                server._current_job_runner.reset(context_token)
+
+        thread = threading.Thread(target=execute)
+        with thread_lock:
+            threads.append(thread)
+        thread.start()
+
+    monkeypatch.setattr(server.ScrapeJobRunner, "start_job", delayed_start)
+    options = dict(prefix="TEST", start=1, end=1, pad=2, sem=None, program="B.Tech.")
+    runner_a, _ = server.start_user_scrape_job(users["a_id"], **options)
+    runner_b, _ = server.start_user_scrape_job(users["b_id"], **options)
+
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert runner_a.status == "failed"
+    assert runner_a.records == [{"enrollment": f"USER{users['a_id']}"}]
+    assert runner_b.status == "completed"
+    assert runner_b.records == [{"enrollment": f"USER{users['b_id']}"}]
+    events = []
+    while not server.update_queue.empty():
+        event = server.update_queue.get_nowait()
+        if event.get("job_id") in {runner_a.job_id, runner_b.job_id}:
+            events.append(event)
+    assert all(
+        event["user_id"] == (users["a_id"] if event["job_id"] == runner_a.job_id else users["b_id"])
+        for event in events
+    )
+    assert any(event.get("message") == f"private-user-{users['a_id']}" for event in events)
+    assert any(event.get("message") == f"private-user-{users['b_id']}" for event in events)
+
+
+def test_interrupted_jobs_are_marked_failed_without_losing_saved_results(users):
+    job_id = f"JOB-{uuid.uuid4().hex}"
+    saved_records = [{"enrollment": "TEST01", "result": "PASS"}]
+    add_job(
+        users["a_id"],
+        job_id,
+        "running",
+        {"status": "running", "job_id": job_id, "records": saved_records, "processed": 1},
+    )
+
+    server.mark_interrupted_scrape_jobs_failed()
+
+    db = SessionLocal()
+    job = db.query(ScrapeJob).filter(ScrapeJob.job_id == job_id).one()
+    history = db.query(ScrapeJobHistory).filter(ScrapeJobHistory.job_id == job_id).one()
+    db.close()
+    assert job.status == "failed"
+    assert json.loads(job.status_json)["records"] == saved_records
+    assert history.user_id == users["a_id"]
+    assert history.status == "failed"
 
 
 def test_websocket_events_are_targeted_to_owner_and_job(users):
@@ -199,6 +401,21 @@ def test_websocket_events_are_targeted_to_owner_and_job(users):
         assert other_job_socket.messages == []
 
     asyncio.run(verify_routing())
+
+
+def test_websocket_rejects_subscription_to_another_users_job(users):
+    job_id = f"JOB-{uuid.uuid4().hex}"
+    add_job(users["a_id"], job_id)
+    token = users["b_headers"]["Authorization"].split(" ", 1)[1]
+
+    with pytest.raises(WebSocketDisconnect) as disconnected:
+        with client.websocket_connect(
+            f"/api/ws?job_id={job_id}",
+            subprotocols=["resultai", token],
+        ):
+            pass
+
+    assert disconnected.value.code == 4404
 
 
 def test_scrape_endpoints_require_authentication():

@@ -10,8 +10,12 @@ All charts use a consistent dark corporate theme.
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
-from typing import List, Dict, Optional, Tuple
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Dict, Iterator, Optional, Tuple
 
 import matplotlib
 matplotlib.use('Agg')  # Non-interactive backend for server-side rendering
@@ -70,25 +74,41 @@ GRADIENT_PALETTE = [
 #  TEMP FILE MANAGEMENT
 # ═══════════════════════════════════════════════════════════════════════
 
-_temp_files: List[str] = []
+_chart_temp_directory: ContextVar[Optional[str]] = ContextVar("report_chart_temp_directory", default=None)
+
+
+@contextmanager
+def chart_temp_scope() -> Iterator[str]:
+    """Give one report generation an isolated chart directory and cleanup scope."""
+    temp_directory = tempfile.mkdtemp(prefix="resultai_report_charts_")
+    token = _chart_temp_directory.set(temp_directory)
+    try:
+        yield temp_directory
+    finally:
+        _chart_temp_directory.reset(token)
+        shutil.rmtree(temp_directory, ignore_errors=True)
 
 
 def get_temp_chart_path(name: str) -> str:
-    """Generate a temp file path for a chart image."""
-    path = os.path.join(tempfile.gettempdir(), f"resultai_chart_{name}.png")
-    _temp_files.append(path)
-    return path
+    """Generate a unique chart path inside the current report's temp scope."""
+    temp_directory = _chart_temp_directory.get()
+    if not temp_directory:
+        raise RuntimeError("Chart paths must be requested inside chart_temp_scope().")
+    safe_name = os.path.basename(name).replace(os.sep, "_")
+    return os.path.join(temp_directory, f"{safe_name}_{uuid.uuid4().hex}.png")
 
 
 def cleanup_temp_charts():
-    """Remove all temporary chart files."""
-    for f in _temp_files:
+    """Remove chart files only from the current report's isolated temp scope."""
+    temp_directory = _chart_temp_directory.get()
+    if not temp_directory or not os.path.isdir(temp_directory):
+        return
+    for entry in os.scandir(temp_directory):
         try:
-            if os.path.exists(f):
-                os.remove(f)
+            if entry.is_file(follow_symlinks=False):
+                os.remove(entry.path)
         except OSError:
             pass
-    _temp_files.clear()
 
 
 # ═══════════════════════════════════════════════════════════════════════

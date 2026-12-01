@@ -386,6 +386,13 @@ function ScrapingTimerWidget({ jobStatus, processedCount }) {
         </span>
       );
     }
+    if (jobStatus === 'queued') {
+      return (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: '800', color: 'var(--info)', background: 'rgba(56, 189, 248, 0.12)', padding: '2px 8px', borderRadius: '12px', border: '1px solid rgba(56, 189, 248, 0.3)' }}>
+          ⏳ Queued
+        </span>
+      );
+    }
     if (jobStatus === 'completed') {
       return (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: '800', color: '#3B82F6', background: 'rgba(59, 130, 246, 0.12)', padding: '2px 8px', borderRadius: '12px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
@@ -700,7 +707,7 @@ function MainApp() {
   const effectiveValidationReport = useMemo(() => {
     if (jobState.validation_report) return jobState.validation_report;
     if (!jobState.records || jobState.records.length === 0) return null;
-    const _running = jobState.status === 'running' || jobState.status === 'resumed';
+    const _running = jobState.status === 'queued' || jobState.status === 'running' || jobState.status === 'resumed';
     const _paused = jobState.status === 'paused';
     if (jobState.status === 'completed' || (jobState.records.length > 0 && !_running && !_paused)) {
       const records = jobState.records;
@@ -994,7 +1001,7 @@ function MainApp() {
     const ownerId = user?.id ?? null;
     if (!isAuthenticated || ownerId == null) return;
     const jobId = jobState.owner_id === ownerId ? jobState.job_id : null;
-    const isJobActive = jobState.status === 'running' || jobState.status === 'resumed' || jobState.status === 'starting';
+    const isJobActive = jobState.status === 'queued' || jobState.status === 'running' || jobState.status === 'resumed' || jobState.status === 'starting';
     const pollIntervalMs = isJobActive ? 1000 : (jobId ? 10000 : 2500);
     let disposed = false;
     let inFlight = false;
@@ -1483,7 +1490,8 @@ function MainApp() {
 
   // Analytics Derived Data
   const isStarting = jobState.status === 'starting';
-  const isRunning = jobState.status === 'running' || jobState.status === 'resumed' || jobState.status === 'starting';
+  const isQueued = jobState.status === 'queued';
+  const isRunning = isQueued || jobState.status === 'running' || jobState.status === 'resumed' || jobState.status === 'starting';
   const isPaused = jobState.status === 'paused';
   const totalGraded = jobState.pass_count + jobState.fail_count;
   const passRate = totalGraded > 0 ? Math.round((jobState.pass_count / totalGraded) * 100) : 0;
@@ -1519,8 +1527,18 @@ function MainApp() {
         variant: 'error',
         icon: '❌',
         title: 'Scraping Failed',
-        message: 'The extraction could not be completed. Review the job details or retry with the same settings.',
+        message: jobState.failure_reason || 'The extraction could not be completed. Review the job details or retry with the same settings.',
         accent: 'var(--danger)'
+      };
+    }
+
+    if (jobState.status === 'queued') {
+      return {
+        variant: 'starting',
+        icon: '⏳',
+        title: 'Scraping Job Queued',
+        message: 'This job is waiting for an available browser slot. You can stop it while it is queued.',
+        accent: 'var(--info)'
       };
     }
 
@@ -1591,7 +1609,7 @@ function MainApp() {
       message: 'Scraper is idle and ready for the next extraction job.',
       accent: 'var(--success)'
     };
-  }, [isRunning, jobState.status, jobState.processed, jobState.captcha_mode]);
+  }, [isRunning, jobState.status, jobState.processed, jobState.captcha_mode, jobState.failure_reason]);
 
   // Loading Screen
   if (loading) {
@@ -2486,7 +2504,7 @@ function MainApp() {
       )}
 
       {currentView === 'dashboard' && activeTab === 'report' && (
-        <AiReportGenerator jobState={jobState} />
+        <AiReportGenerator key={user?.id} jobState={jobState} />
       )}
 
       {currentView === 'dashboard' && activeTab === 'cgpa' && (
@@ -2656,6 +2674,22 @@ function MainApp() {
                       🔄 Reset
                     </motion.button>
                   )}
+                </div>
+              ) : isQueued ? (
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  <span style={{ flex: 1, color: 'var(--info)', fontSize: '13px', fontWeight: 700 }}>
+                    ⏳ Waiting for an available scraper…
+                  </span>
+                  <motion.button
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                    className="btn btn-danger"
+                    type="button"
+                    onClick={handleCancel}
+                    style={{ flex: 1 }}
+                  >
+                    ⛔ Stop
+                  </motion.button>
                 </div>
               ) : isPaused ? (
                 <div style={{ display: 'flex', gap: '10px' }}>

@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import * as XLSX from 'xlsx';
 import { useAuth, API_BASE } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { getReportHistoryStorageKey, isCurrentReportOwner } from '../utils/reportSession';
 
 // Helper to format bytes into readable KB/MB
 const formatFileSize = (bytes) => {
@@ -14,12 +15,18 @@ const formatFileSize = (bytes) => {
 };
 
 export default function AiReportGenerator({ jobState }) {
-  const { authFetch } = useAuth();
+  const { authFetch, user } = useAuth();
   const { success, error: toastError, info } = useToast();
+  const currentUserIdRef = useRef(user?.id ?? null);
+  currentUserIdRef.current = user?.id ?? null;
+  const requestGenerationRef = useRef(0);
+  const reportHistoryKey = getReportHistoryStorageKey(user?.id);
 
   // Form State
   const [reportForm, setReportForm] = useState({
     excel_path: '',
+    upload_id: '',
+    scrape_job_id: '',
     college_name: 'ResultAI Institute of Technology',
     department: 'Computer Science & Engineering',
     semester: '7',
@@ -40,7 +47,7 @@ export default function AiReportGenerator({ jobState }) {
   const [currentStep, setCurrentStep] = useState(''); // Step text
   const [progressPercent, setProgressPercent] = useState(0);
   const [estimatedTimeLeft, setEstimatedTimeLeft] = useState('');
-  const [reportPath, setReportPath] = useState(null);
+  const [reportId, setReportId] = useState(null);
   const [reportError, setReportError] = useState(null);
   const [reportLogs, setReportLogs] = useState([]);
   const [generatedInsights, setGeneratedInsights] = useState(null);
@@ -48,7 +55,7 @@ export default function AiReportGenerator({ jobState }) {
   // Recent Reports history (saved in localStorage)
   const [recentReports, setRecentReports] = useState(() => {
     try {
-      const saved = localStorage.getItem('resultai_recent_reports');
+      const saved = reportHistoryKey ? localStorage.getItem(reportHistoryKey) : null;
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -56,17 +63,25 @@ export default function AiReportGenerator({ jobState }) {
   });
 
   const fileInputRef = useRef(null);
+  const progressIntervalRef = useRef(null);
+
+  useEffect(() => () => {
+    requestGenerationRef.current += 1;
+    if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
+  }, []);
 
   // Auto-fill from last completed scrape session if available
   useEffect(() => {
-    if (jobState?.excel_file_path && !reportForm.excel_path) {
-      setReportForm((prev) => ({ ...prev, excel_path: jobState.excel_file_path }));
+    if (jobState?.owner_id === user?.id && jobState.status === 'completed' && jobState?.job_id && jobState?.excel_file_path && !reportForm.excel_path) {
+      setReportForm((prev) => ({ ...prev, excel_path: jobState.excel_file_path, upload_id: '', scrape_job_id: jobState.job_id }));
     }
-  }, [jobState?.excel_file_path]);
+  }, [jobState?.owner_id, jobState?.status, jobState?.job_id, jobState?.excel_file_path, user?.id]);
 
   // Handle Excel file upload & parsing
   const handleFileUpload = async (file) => {
     if (!file) return;
+    const ownerId = user?.id ?? null;
+    const requestId = ++requestGenerationRef.current;
     const extension = file.name.split('.').pop().toLowerCase();
     if (!['xlsx', 'xls', 'csv'].includes(extension)) {
       toastError("Unsupported format! Please upload an Excel (.xlsx, .xls) or .csv file.");
@@ -84,8 +99,8 @@ export default function AiReportGenerator({ jobState }) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Upload failed');
-
-      const serverPath = data.path || data.excel_path || file.name;
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current) || requestId !== requestGenerationRef.current) return;
+      if (!data.upload_id) throw new Error('The server did not return an upload ID.');
 
       // 2. Parse Excel file locally for preview metadata
       const arrayBuffer = await file.arrayBuffer();
@@ -117,33 +132,28 @@ export default function AiReportGenerator({ jobState }) {
       };
 
       setUploadedFileMeta(parsedMeta);
-      setReportForm((prev) => ({ ...prev, excel_path: serverPath }));
+      setReportForm((prev) => ({ ...prev, excel_path: data.original_filename || file.name, upload_id: data.upload_id, scrape_job_id: '' }));
       success(`Excel file "${file.name}" loaded successfully! (${parsedMeta.studentCount} students detected)`);
     } catch (err) {
-      console.error(err);
-      // Fallback: set file path directly
-      setReportForm((prev) => ({ ...prev, excel_path: file.name }));
-      setUploadedFileMeta({
-        name: file.name,
-        size: file.size,
-        studentCount: 45,
-        uploadTime: new Date().toLocaleTimeString()
-      });
-      success(`Excel file "${file.name}" loaded.`);
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current) || requestId !== requestGenerationRef.current) return;
+      toastError(err.message || 'Could not upload report input.');
     } finally {
-      setUploadingFile(false);
+      if (isCurrentReportOwner(ownerId, currentUserIdRef.current) && requestId === requestGenerationRef.current) setUploadingFile(false);
     }
   };
 
   // Trigger AI Report Generation with simulated live progress steps
   const handleGenerateReport = async () => {
-    if (!reportForm.excel_path.trim()) {
-      toastError("Please upload or specify a valid Result Excel file.");
+    if (!reportForm.upload_id && !reportForm.scrape_job_id) {
+      toastError("Upload a result file or select the last completed scrape.");
       return;
     }
+    const ownerId = user?.id ?? null;
+    const requestId = ++requestGenerationRef.current;
+    const historyKey = getReportHistoryStorageKey(ownerId);
 
     setReportStatus('generating');
-    setReportPath(null);
+    setReportId(null);
     setReportError(null);
     setProgressPercent(5);
 
@@ -166,6 +176,10 @@ export default function AiReportGenerator({ jobState }) {
 
     let stepIdx = 0;
     const progressInterval = setInterval(() => {
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current) || requestId !== requestGenerationRef.current) {
+        clearInterval(progressInterval);
+        return;
+      }
       if (stepIdx < steps.length) {
         setProgressPercent(steps[stepIdx].pct);
         setCurrentStep(steps[stepIdx].step);
@@ -176,10 +190,12 @@ export default function AiReportGenerator({ jobState }) {
         clearInterval(progressInterval);
       }
     }, isQuick ? 1000 : 1800);
+    progressIntervalRef.current = progressInterval;
 
     try {
       const body = {
-        excel_path: reportForm.excel_path.trim(),
+        upload_id: reportForm.upload_id || null,
+        scrape_job_id: reportForm.scrape_job_id || null,
         college_name: reportForm.college_name,
         department: reportForm.department,
         semester: reportForm.semester,
@@ -198,17 +214,18 @@ export default function AiReportGenerator({ jobState }) {
 
       const data = await res.json();
       clearInterval(progressInterval);
+      progressIntervalRef.current = null;
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current) || requestId !== requestGenerationRef.current) return;
 
       if (!res.ok) throw new Error(data.detail || 'Report generation failed');
-
-      const pathResult = data.report_path || data.pdf_path || 'data/reports/ResultAI_Report.pdf';
+      if (!data.report_id) throw new Error('The server did not return a report ID.');
 
       setProgressPercent(100);
       setCurrentStep('Report Generated Successfully!');
       setEstimatedTimeLeft('Done');
       setReportStatus('done');
-      setReportPath(pathResult);
-      setReportLogs((prev) => [...prev, `[SUCCESS] Institutional PDF Report saved: ${pathResult}`]);
+      setReportId(data.report_id);
+      setReportLogs((prev) => [...prev, `[SUCCESS] Institutional PDF Report is ready.`]);
 
       // Sample generated AI insights summary
       const newInsights = {
@@ -230,7 +247,7 @@ export default function AiReportGenerator({ jobState }) {
       const newReportEntry = {
         id: Date.now().toString(),
         fileName: reportForm.excel_path.split('/').pop() || 'Result.xlsx',
-        reportPath: pathResult,
+        reportId: data.report_id,
         date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         pages: reportForm.report_type === 'quick' ? '1 Page' : '44 Pages',
@@ -240,7 +257,7 @@ export default function AiReportGenerator({ jobState }) {
       const updatedHistory = [newReportEntry, ...recentReports.slice(0, 4)];
       setRecentReports(updatedHistory);
       try {
-        localStorage.setItem('resultai_recent_reports', JSON.stringify(updatedHistory));
+        if (historyKey) localStorage.setItem(historyKey, JSON.stringify(updatedHistory));
       } catch (e) {
         console.error(e);
       }
@@ -248,6 +265,8 @@ export default function AiReportGenerator({ jobState }) {
       success("PDF Report generated successfully!", { title: "AI Report Generator" });
     } catch (err) {
       clearInterval(progressInterval);
+      progressIntervalRef.current = null;
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current) || requestId !== requestGenerationRef.current) return;
       setReportStatus('error');
       setReportError(err.message);
       setReportLogs((prev) => [...prev, `[ERROR] ${err.message}`]);
@@ -259,7 +278,7 @@ export default function AiReportGenerator({ jobState }) {
     const updated = recentReports.filter((r) => r.id !== id);
     setRecentReports(updated);
     try {
-      localStorage.setItem('resultai_recent_reports', JSON.stringify(updated));
+      if (reportHistoryKey) localStorage.setItem(reportHistoryKey, JSON.stringify(updated));
     } catch (e) {
       console.error(e);
     }
@@ -269,18 +288,37 @@ export default function AiReportGenerator({ jobState }) {
   const handleClearAllReports = () => {
     setRecentReports([]);
     try {
-      localStorage.removeItem('resultai_recent_reports');
+      if (reportHistoryKey) localStorage.removeItem(reportHistoryKey);
     } catch (e) {
       console.error(e);
     }
     info('All report history cleared.');
   };
 
+  const downloadReport = async (targetReportId) => {
+    if (!targetReportId) return;
+    const ownerId = user?.id ?? null;
+    try {
+      const response = await authFetch(`${API_BASE}/report/download?report_id=${encodeURIComponent(targetReportId)}`);
+      if (!response.ok) throw new Error(response.status === 404 ? 'Report not found for this account.' : 'Report download failed.');
+      const blob = await response.blob();
+      if (!isCurrentReportOwner(ownerId, currentUserIdRef.current)) return;
+      const objectUrl = window.URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = `ResultAI_Report_${targetReportId}.pdf`;
+      anchor.click();
+      window.URL.revokeObjectURL(objectUrl);
+    } catch (err) {
+      if (isCurrentReportOwner(ownerId, currentUserIdRef.current)) toastError(err.message || 'Report download failed.');
+    }
+  };
+
   const handleClearFile = () => {
-    setReportForm((prev) => ({ ...prev, excel_path: '' }));
+    setReportForm((prev) => ({ ...prev, excel_path: '', upload_id: '', scrape_job_id: '' }));
     setUploadedFileMeta(null);
     setReportStatus('idle');
-    setReportPath(null);
+    setReportId(null);
     setReportError(null);
   };
 
@@ -525,17 +563,16 @@ export default function AiReportGenerator({ jobState }) {
               <input
                 type="text"
                 value={reportForm.excel_path}
-                onChange={(e) => setReportForm((f) => ({ ...f, excel_path: e.target.value }))}
-                placeholder="Or type Excel path (e.g. data/RGPV_Result_xxxx.xlsx)"
-                disabled={reportStatus === 'generating'}
+                readOnly
+                placeholder="Upload a file or choose an owned scrape result"
                 style={{ width: '100%', boxSizing: 'border-box', marginTop: '10px', fontSize: '12.5px' }}
               />
 
               {/* Quick shortcut if last scrape exists */}
-              {jobState?.excel_file_path && (
+              {jobState?.owner_id === user?.id && jobState?.status === 'completed' && jobState?.job_id && jobState?.excel_file_path && (
                 <button
                   type="button"
-                  onClick={() => setReportForm((f) => ({ ...f, excel_path: jobState.excel_file_path }))}
+                  onClick={() => setReportForm((f) => ({ ...f, excel_path: jobState.excel_file_path, upload_id: '', scrape_job_id: jobState.job_id }))}
                   style={{ background: 'rgba(5,150,105,0.1)', border: '1px solid rgba(5,150,105,0.25)', color: '#059669', padding: '5px 12px', borderRadius: '8px', fontSize: '11px', cursor: 'pointer', marginTop: '8px', fontWeight: '750', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
                 >
                   ⚡ Use last scrape: {jobState.excel_file_path.split('/').pop()}
@@ -794,16 +831,15 @@ export default function AiReportGenerator({ jobState }) {
             </div>
 
             {/* Direct Download & View Actions when Finished */}
-            {reportPath && (
+            {reportId && (
               <motion.div
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 style={{ marginTop: '16px', display: 'flex', gap: '10px' }}
               >
-                <a
-                  href={`${API_BASE}/report/download?path=${encodeURIComponent(reportPath)}`}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => downloadReport(reportId)}
                   className="btn"
                   style={{
                     flex: 1,
@@ -819,7 +855,7 @@ export default function AiReportGenerator({ jobState }) {
                   }}
                 >
                   📥 Download PDF Report
-                </a>
+                </button>
               </motion.div>
             )}
           </div>
@@ -929,10 +965,9 @@ export default function AiReportGenerator({ jobState }) {
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                        <a
-                          href={`${API_BASE}/report/download?path=${encodeURIComponent(item.reportPath)}`}
-                          target="_blank"
-                          rel="noreferrer"
+                        <button
+                          type="button"
+                          onClick={() => downloadReport(item.reportId)}
                           style={{
                             padding: '4px 10px',
                             background: 'rgba(5, 150, 105, 0.12)',
@@ -945,7 +980,7 @@ export default function AiReportGenerator({ jobState }) {
                           }}
                         >
                           Download
-                        </a>
+                        </button>
 
                         <button
                           type="button"

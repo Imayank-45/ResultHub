@@ -22,7 +22,7 @@ from report_generator.config import ReportConfig
 from report_generator.data_loader import load_from_excel, load_from_records, ReportDataset
 from report_generator.analytics_engine import compute_analytics
 from report_generator.pdf_builder import PDFReport
-from report_generator.chart_renderer import cleanup_temp_charts
+from report_generator.chart_renderer import chart_temp_scope, cleanup_temp_charts
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -55,7 +55,7 @@ from report_generator.report_sections import (
 #  REPORT GENERATION PIPELINE
 # ═══════════════════════════════════════════════════════════════════════
 
-def generate_report(
+def _generate_report_in_chart_scope(
     input_path: Optional[str] = None,
     compare_path: Optional[str] = None,
     records: Optional[List[Dict[str, Any]]] = None,
@@ -217,6 +217,38 @@ def generate_report(
     print("=" * 65 + "\n")
 
     return output
+
+
+def generate_report(
+    input_path: Optional[str] = None,
+    compare_path: Optional[str] = None,
+    records: Optional[List[Dict[str, Any]]] = None,
+    college_name: str = "Rajiv Gandhi Proudyogiki Vishwavidyalaya",
+    department: str = "Department of Information Technology",
+    semester: str = "",
+    program: str = "B.Tech.",
+    output_dir: str = "data/reports",
+    job_id: str = "",
+    logo_path: Optional[str] = None,
+    max_student_pages: Optional[int] = 100,
+    report_type: str = "quick",
+) -> str:
+    """Generate a report while isolating chart temp files to this invocation."""
+    with chart_temp_scope():
+        return _generate_report_in_chart_scope(
+            input_path=input_path,
+            compare_path=compare_path,
+            records=records,
+            college_name=college_name,
+            department=department,
+            semester=semester,
+            program=program,
+            output_dir=output_dir,
+            job_id=job_id,
+            logo_path=logo_path,
+            max_student_pages=max_student_pages,
+            report_type=report_type,
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════
