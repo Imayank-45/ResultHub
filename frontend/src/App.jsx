@@ -21,7 +21,6 @@ import AiReportGenerator from './components/AiReportGenerator';
 import RgpvStudentHub from './RgpvStudentHub';
 import FileConverterPage from './pages/FileConverterPage';
 import MidSemStudio from './components/MidSemStudio';
-import SubjectMarksManager from './components/SubjectMarksManager';
 import { getHeadlessMode } from './utils/scraperSettings';
 
 
@@ -810,6 +809,13 @@ function MainApp() {
 
   // Navigation tab state inside dashboard
   const [activeTab, setActiveTab] = useState('extractor'); // extractor, compare, or report
+  const navigateTo = useCallback((view, tab = 'extractor') => {
+    setCurrentView(view);
+    setActiveTab(view === 'dashboard' ? tab : 'extractor');
+    setSelectedRecord(null);
+    setShowCustomExportModal(false);
+  }, []);
+  const activePage = currentView === 'dashboard' ? `dashboard:${activeTab}` : currentView;
 
   // Report Generator state
   const [reportForm, setReportForm] = useState({
@@ -1717,7 +1723,7 @@ function MainApp() {
         transition={{ duration: 0.4 }}
         className="app-header"
       >
-        <div className="logo-container" onClick={() => setCurrentView('dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}>
+        <div className="logo-container" onClick={() => navigateTo('dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}>
           <img 
             src="/logo.png" 
             alt="ResultAI Logo" 
@@ -1750,8 +1756,7 @@ function MainApp() {
               fontSize: '12px'
             }}
             onClick={() => {
-              setCurrentView('dashboard');
-              setActiveTab('extractor');
+              navigateTo('dashboard');
             }}
           >
             Result Extractor
@@ -1768,7 +1773,7 @@ function MainApp() {
               fontWeight: '700',
               fontSize: '12px'
             }}
-            onClick={() => setCurrentView('mid_sem_studio')}
+            onClick={() => navigateTo('mid_sem_studio')}
           >
             📝 Mid-Sem Studio
           </button>
@@ -1784,7 +1789,7 @@ function MainApp() {
               fontWeight: '700',
               fontSize: '12px'
             }}
-            onClick={() => setCurrentView('history')}
+            onClick={() => navigateTo('history')}
           >
             📜 Scraping History
           </button>
@@ -1839,8 +1844,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${(currentView === 'dashboard' && activeTab === 'report') ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('dashboard');
-                      setActiveTab('report');
+                      navigateTo('dashboard', 'report');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1850,8 +1854,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${(currentView === 'dashboard' && activeTab === 'cgpa') ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('dashboard');
-                      setActiveTab('cgpa');
+                      navigateTo('dashboard', 'cgpa');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1861,8 +1864,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${(currentView === 'dashboard' && activeTab === 'custom_export') ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('dashboard');
-                      setActiveTab('custom_export');
+                      navigateTo('dashboard', 'custom_export');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1872,7 +1874,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${currentView === 'studio' ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('studio');
+                      navigateTo('studio');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1882,7 +1884,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${currentView === 'file_converter' ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('file_converter');
+                      navigateTo('file_converter');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1892,7 +1894,7 @@ function MainApp() {
                     type="button"
                     className={`tools-dropdown-item ${currentView === 'rgpv_hub' ? 'active' : ''}`}
                     onClick={() => {
-                      setCurrentView('rgpv_hub');
+                      navigateTo('rgpv_hub');
                       setToolsDropdownOpen(false);
                     }}
                   >
@@ -1919,7 +1921,7 @@ function MainApp() {
               alignItems: 'center',
               gap: '6px'
             }}
-            onClick={() => setCurrentView('profile')}
+            onClick={() => navigateTo('profile')}
           >
             <svg width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
               <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
@@ -1942,7 +1944,7 @@ function MainApp() {
               alignItems: 'center',
               gap: '6px'
             }}
-            onClick={() => setCurrentView('feedback')}
+            onClick={() => navigateTo('feedback')}
           >
             <svg width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
@@ -1964,7 +1966,7 @@ function MainApp() {
               alignItems: 'center',
               gap: '6px'
             }}
-            onClick={() => setCurrentView('about')}
+            onClick={() => navigateTo('about')}
           >
             <svg width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
               <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z" />
@@ -2053,9 +2055,9 @@ function MainApp() {
                       key={label}
                       className={`mobile-nav-item${isActive ? ' active' : ''}`}
                       onClick={() => {
-                        if (label === 'Result Extractor') { setCurrentView('dashboard'); setActiveTab('extractor'); }
-                        if (label === 'Mid-Sem Studio') setCurrentView('mid_sem_studio');
-                        if (label === 'Scraping History') setCurrentView('history');
+                        if (label === 'Result Extractor') navigateTo('dashboard');
+                        if (label === 'Mid-Sem Studio') navigateTo('mid_sem_studio');
+                        if (label === 'Scraping History') navigateTo('history');
                         setMobileNavOpen(false);
                         setMobileNavSearch('');
                       }}
@@ -2069,12 +2071,12 @@ function MainApp() {
                 {/* Tools & Utilities collapsible section */}
                 {(() => {
                   const toolItems = [
-                    { label: 'AI Report Generator', icon: '📄', action: () => { setCurrentView('dashboard'); setActiveTab('report'); } },
-                    { label: 'CGPA Calculator', icon: '🧮', action: () => { setCurrentView('dashboard'); setActiveTab('cgpa'); } },
-                    { label: 'Custom Export Studio', icon: '⚙️', action: () => { setCurrentView('dashboard'); setActiveTab('custom_export'); } },
-                    { label: 'Result Compare Studio', icon: '📊', action: () => setCurrentView('studio') },
-                    { label: 'File Converter', icon: '🔄', action: () => setCurrentView('file_converter') },
-                    { label: 'RGPV Student Hub', icon: '🎓', action: () => setCurrentView('rgpv_hub') },
+                    { label: 'AI Report Generator', icon: '📄', action: () => navigateTo('dashboard', 'report') },
+                    { label: 'CGPA Calculator', icon: '🧮', action: () => navigateTo('dashboard', 'cgpa') },
+                    { label: 'Custom Export Studio', icon: '⚙️', action: () => navigateTo('dashboard', 'custom_export') },
+                    { label: 'Result Compare Studio', icon: '📊', action: () => navigateTo('studio') },
+                    { label: 'File Converter', icon: '🔄', action: () => navigateTo('file_converter') },
+                    { label: 'RGPV Student Hub', icon: '🎓', action: () => navigateTo('rgpv_hub') },
                   ];
                   const filteredTools = mobileNavSearch.trim()
                     ? toolItems.filter(t => t.label.toLowerCase().includes(mobileNavSearch.toLowerCase()))
@@ -2156,9 +2158,9 @@ function MainApp() {
                       key={label}
                       className={`mobile-nav-item${isActive ? ' active' : ''}`}
                       onClick={() => {
-                        if (label === 'My Profile') setCurrentView('profile');
-                        if (label === 'Feedback') setCurrentView('feedback');
-                        if (label === 'About') setCurrentView('about');
+                        if (label === 'My Profile') navigateTo('profile');
+                        if (label === 'Feedback') navigateTo('feedback');
+                        if (label === 'About') navigateTo('about');
                         setMobileNavOpen(false);
                         setMobileNavSearch('');
                       }}
@@ -2323,7 +2325,7 @@ function MainApp() {
                   </div>
 
                   <button
-                    onClick={() => { setCurrentView('profile'); setUserDropdownOpen(false); }}
+                    onClick={() => { navigateTo('profile'); setUserDropdownOpen(false); }}
                     style={{
                       width: '100%',
                       textAlign: 'left',
@@ -2343,7 +2345,7 @@ function MainApp() {
                   </button>
 
                   <button
-                    onClick={() => { setCurrentView('mid_sem_studio'); setUserDropdownOpen(false); }}
+                    onClick={() => { navigateTo('mid_sem_studio'); setUserDropdownOpen(false); }}
                     style={{
                       width: '100%',
                       textAlign: 'left',
@@ -2364,7 +2366,7 @@ function MainApp() {
 
 
                   <button
-                    onClick={() => { setCurrentView('history'); setUserDropdownOpen(false); }}
+                    onClick={() => { navigateTo('history'); setUserDropdownOpen(false); }}
                     style={{
                       width: '100%',
                       textAlign: 'left',
@@ -2384,7 +2386,7 @@ function MainApp() {
                   </button>
 
                   <button
-                    onClick={() => { setCurrentView('dashboard'); setUserDropdownOpen(false); }}
+                    onClick={() => { navigateTo('dashboard'); setUserDropdownOpen(false); }}
                     style={{
                       width: '100%',
                       textAlign: 'left',
@@ -2432,15 +2434,16 @@ function MainApp() {
         </div>
       </motion.header>
 
-      {/* RENDER CURRENT VIEW */}
-      {currentView === 'profile' && (
-        <ProfilePage onBackToDashboard={() => setCurrentView('dashboard')} />
+      {/* Render one keyed page subtree so navigation always unmounts the previous page. */}
+      <React.Fragment key={activePage}>
+      {activePage === 'profile' && (
+        <ProfilePage onBackToDashboard={() => navigateTo('dashboard')} />
       )}
 
-      {currentView === 'history' && (
+      {activePage === 'history' && (
         <HistoryPage
           key={user?.id}
-          onBackToDashboard={() => { setCurrentView('dashboard'); setActiveTab('extractor'); }}
+          onBackToDashboard={() => navigateTo('dashboard')}
           onRerunJob={(job) => {
             if (job.prefix) setPrefix(job.prefix);
             if (job.start_roll) setStart(String(job.start_roll));
@@ -2448,22 +2451,21 @@ function MainApp() {
             if (job.pad) setPad(String(job.pad));
             if (job.sem !== undefined) setSem(job.sem || '');
             if (job.program) setProgram(job.program);
-            setCurrentView('dashboard');
-            setActiveTab('extractor');
+            navigateTo('dashboard');
             info(`Pre-filled configuration for ${job.job_id}. Click Start Extraction to run!`);
           }}
         />
       )}
 
-      {currentView === 'feedback' && (
+      {activePage === 'feedback' && (
         <FeedbackPage />
       )}
 
-      {currentView === 'about' && (
+      {activePage === 'about' && (
         <AboutPage />
       )}
 
-      {currentView === 'rgpv_hub' && (
+      {activePage === 'rgpv_hub' && (
         <motion.div
           key="rgpv_hub"
           initial={{ opacity: 0, y: 16 }}
@@ -2476,7 +2478,7 @@ function MainApp() {
         </motion.div>
       )}
 
-      {currentView === 'file_converter' && (
+      {activePage === 'file_converter' && (
         <motion.div
           key="file_converter"
           initial={{ opacity: 0, y: 16 }}
@@ -2485,29 +2487,29 @@ function MainApp() {
           transition={{ duration: 0.35 }}
           style={{ width: '100%', padding: '0 20px', boxSizing: 'border-box' }}
         >
-          <FileConverterPage onBackToDashboard={() => setCurrentView('dashboard')} />
+          <FileConverterPage onBackToDashboard={() => navigateTo('dashboard')} />
         </motion.div>
       )}
 
 
 
-      {currentView === 'mid_sem_studio' && (
+      {activePage === 'mid_sem_studio' && (
         <MidSemStudio theme={theme} />
       )}
 
-      {currentView === 'subject_marks_manager' && (
+      {activePage === 'subject_marks_manager' && (
         <MidSemStudio theme={theme} initialTab="subject_marks_manager" />
       )}
 
-      {currentView === 'studio' && (
+      {activePage === 'studio' && (
         <ResultCompareStudio />
       )}
 
-      {currentView === 'dashboard' && activeTab === 'report' && (
+      {activePage === 'dashboard:report' && (
         <AiReportGenerator key={user?.id} jobState={jobState} />
       )}
 
-      {currentView === 'dashboard' && activeTab === 'cgpa' && (
+      {activePage === 'dashboard:cgpa' && (
         <motion.div
           key="cgpa"
           initial={{ opacity: 0, y: 16 }}
@@ -2520,7 +2522,7 @@ function MainApp() {
         </motion.div>
       )}
 
-      {currentView === 'dashboard' && activeTab === 'custom_export' && (
+      {activePage === 'dashboard:custom_export' && (
         <motion.div
           key="custom_export"
           initial={{ opacity: 0, y: 16 }}
@@ -2537,7 +2539,7 @@ function MainApp() {
         </motion.div>
       )}
 
-      {currentView === 'dashboard' && activeTab === 'extractor' && (
+      {activePage === 'dashboard:extractor' && (
         <div className="dashboard-grid">
           <aside className="extraction-panel-aside">
             <motion.div 
@@ -2562,7 +2564,7 @@ function MainApp() {
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => setCurrentView('history')}
+                  onClick={() => navigateTo('history')}
                   style={{ padding: '4px 10px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}
                 >
                   📜 History
@@ -3346,10 +3348,11 @@ function MainApp() {
           </motion.main>
         </div>
       )}
+      </React.Fragment>
 
       {/* STUDENT GRADES DETAIL MODAL */}
       <AnimatePresence>
-        {selectedRecord && (
+        {activePage === 'dashboard:extractor' && selectedRecord && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="modal-overlay" onClick={() => setSelectedRecord(null)}>
             <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }} className="modal-content" onClick={e => e.stopPropagation()}>
               <div className="modal-header">
@@ -3399,7 +3402,7 @@ function MainApp() {
 
       {/* CUSTOM EXPORT MODAL OVERLAY */}
       <AnimatePresence>
-        {showCustomExportModal && (
+        {activePage === 'dashboard:extractor' && showCustomExportModal && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="modal-overlay" onClick={() => setShowCustomExportModal(false)}>
             <motion.div 
               initial={{ scale: 0.95, opacity: 0 }} 

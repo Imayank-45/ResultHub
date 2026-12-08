@@ -181,6 +181,140 @@ def test_user_jobs_are_private_and_downloads_are_owner_scoped(users, tmp_path, m
     assert all(row["job_id"] != job_id for row in other_history)
 
 
+def test_missing_excel_download_is_rebuilt_from_owners_completed_job(users, tmp_path, monkeypatch):
+    job_id = f"JOB-{uuid.uuid4().hex}"
+    user_root = tmp_path / "users" / str(users["a_id"])
+    monkeypatch.setattr(server, "user_job_directory", lambda user_id, job_id=None: str(
+        user_root / "jobs" / job_id if job_id else user_root
+    ))
+    legacy_path = tmp_path / "previous-location" / "result.xlsx"
+    status = {
+        "status": "completed",
+        "job_id": job_id,
+        "records": [
+            {
+                "enrollment": "TEST01",
+                "name": "Student One",
+                "result": "PASS",
+                "sgpa": 8.5,
+                "cgpa": 8.2,
+                "subjects": {"CS101": "A"},
+            }
+        ],
+        "selected_fields": None,
+    }
+    add_job(
+        users["a_id"],
+        job_id,
+        "completed",
+        status,
+        str(legacy_path),
+    )
+    add_history(users["a_id"], job_id, str(legacy_path))
+
+    response = client.get(
+        "/api/scrape/download",
+        params={"job_id": job_id},
+        headers=users["a_headers"],
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert response.content.startswith(b"PK")
+
+    db = SessionLocal()
+    job = db.query(ScrapeJob).filter(ScrapeJob.job_id == job_id).one()
+    history = db.query(ScrapeJobHistory).filter(
+        ScrapeJobHistory.job_id == job_id,
+        ScrapeJobHistory.user_id == users["a_id"],
+    ).one()
+    assert job.excel_file_path == history.excel_file_path
+    assert job.excel_file_path.startswith(str(user_root))
+    db.close()
+
+
+def test_scrape_history_deduplicates_jobs_per_user(users):
+    job_id = f"JOB-{uuid.uuid4().hex}"
+    add_history(users["a_id"], job_id)
+    canonical_id = add_history(users["a_id"], job_id)
+    add_history(users["b_id"], job_id)
+
+    db = SessionLocal()
+    canonical = db.query(ScrapeJobHistory).filter(ScrapeJobHistory.id == canonical_id).one()
+    canonical.processed_students = 3
+    canonical.passed_count = 2
+    canonical.failed_count = 1
+    db.commit()
+    db.close()
+
+    owner_response = client.get(
+        "/api/scrape/history",
+        params={"limit": 1},
+        headers=users["a_headers"],
+    )
+    other_response = client.get(
+        "/api/scrape/history",
+        params={"limit": 1},
+        headers=users["b_headers"],
+    )
+
+    assert owner_response.status_code == 200
+    owner_data = owner_response.json()
+    assert owner_data["total_count"] == 1
+    assert len(owner_data["history"]) == 1
+    assert owner_data["history"][0]["id"] == canonical_id
+    assert owner_data["summary"] == {
+        "total_jobs": 1,
+        "total_students_scraped": 3,
+        "avg_pass_rate": 66.7,
+        "total_excel_files": 0,
+    }
+
+    assert other_response.status_code == 200
+    other_data = other_response.json()
+    assert other_data["total_count"] == 1
+    assert len(other_data["history"]) == 1
+    assert other_data["history"][0]["job_id"] == job_id
+
+    delete_response = client.delete(
+        f"/api/scrape/history/{canonical_id}",
+        headers=users["a_headers"],
+    )
+    assert delete_response.status_code == 200
+
+    db = SessionLocal()
+    assert db.query(ScrapeJobHistory).filter(
+        ScrapeJobHistory.user_id == users["a_id"],
+        ScrapeJobHistory.job_id == job_id,
+    ).count() == 0
+    assert db.query(ScrapeJobHistory).filter(
+        ScrapeJobHistory.user_id == users["b_id"],
+        ScrapeJobHistory.job_id == job_id,
+    ).count() == 1
+    db.close()
+
+    add_history(users["a_id"], job_id)
+    add_history(users["a_id"], job_id)
+    runner = server.ScrapeJobRunner(
+        prefix="TEST", start=1, end=3, pad=2, sem=None, program="B.Tech.",
+        user_id=users["a_id"], job_id=job_id,
+    )
+    runner.processed = 3
+    runner.pass_count = 2
+    runner.fail_count = 1
+    runner._persist_history()
+
+    db = SessionLocal()
+    owner_rows = db.query(ScrapeJobHistory).filter(
+        ScrapeJobHistory.user_id == users["a_id"],
+        ScrapeJobHistory.job_id == job_id,
+    ).all()
+    db.close()
+    assert len(owner_rows) == 1
+
+
 def test_foreign_user_cannot_cancel_or_clear_owner_history(users):
     job_id = f"JOB-{uuid.uuid4().hex}"
     add_job(users["a_id"], job_id)

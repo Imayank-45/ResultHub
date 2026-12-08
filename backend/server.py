@@ -36,7 +36,7 @@ from backend.subject_marks_router import router as subject_marks_router
 
 
 # Import Database & Auth modules
-from sqlalchemy import text
+from sqlalchemy import func, text
 from backend.db.database import Base, engine, SessionLocal
 from backend.db.models import User, ScrapeJob, ScrapeJobHistory
 from backend.db.auth import get_password_hash, get_current_user, decode_token, SECRET_KEY
@@ -315,10 +315,13 @@ class ScrapeJobRunner:
         db = SessionLocal()
         try:
             duration = int(time.time() - self.start_time)
-            history = db.query(ScrapeJobHistory).filter(
+            histories = db.query(ScrapeJobHistory).filter(
                 ScrapeJobHistory.job_id == self.job_id,
                 ScrapeJobHistory.user_id == self.user_id
-            ).first()
+            ).order_by(ScrapeJobHistory.id.desc()).all()
+            history = histories[0] if histories else None
+            for duplicate in histories[1:]:
+                db.delete(duplicate)
             if not history:
                 history = ScrapeJobHistory(
                     job_id=self.job_id,
@@ -1154,7 +1157,17 @@ def get_scraping_history(
 ):
     db = SessionLocal()
     try:
-        query = db.query(ScrapeJobHistory).filter(ScrapeJobHistory.user_id == current_user.id)
+        latest_history_ids = (
+            db.query(func.max(ScrapeJobHistory.id).label("id"))
+            .filter(ScrapeJobHistory.user_id == current_user.id)
+            .group_by(ScrapeJobHistory.job_id)
+            .subquery()
+        )
+        history_query = db.query(ScrapeJobHistory).join(
+            latest_history_ids,
+            ScrapeJobHistory.id == latest_history_ids.c.id
+        )
+        query = history_query
         
         # Search filter
         if search and search.strip():
@@ -1170,7 +1183,7 @@ def get_scraping_history(
             query = query.filter(ScrapeJobHistory.status == status.lower())
 
         # Calculate summary statistics across all history
-        all_histories = db.query(ScrapeJobHistory).filter(ScrapeJobHistory.user_id == current_user.id).all()
+        all_histories = history_query.all()
         total_jobs = len(all_histories)
         total_students_scraped = sum(h.processed_students for h in all_histories)
         total_passed = sum(h.passed_count for h in all_histories)
@@ -1180,13 +1193,13 @@ def get_scraping_history(
 
         # Sorting
         if sort == "oldest":
-            query = query.order_by(ScrapeJobHistory.created_at.asc())
+            query = query.order_by(ScrapeJobHistory.created_at.asc(), ScrapeJobHistory.id.asc())
         elif sort == "most_students":
-            query = query.order_by(ScrapeJobHistory.processed_students.desc())
+            query = query.order_by(ScrapeJobHistory.processed_students.desc(), ScrapeJobHistory.id.desc())
         elif sort == "fastest":
-            query = query.order_by(ScrapeJobHistory.processing_time_seconds.asc())
+            query = query.order_by(ScrapeJobHistory.processing_time_seconds.asc(), ScrapeJobHistory.id.desc())
         else: # newest
-            query = query.order_by(ScrapeJobHistory.created_at.desc())
+            query = query.order_by(ScrapeJobHistory.created_at.desc(), ScrapeJobHistory.id.desc())
 
         total_count = query.count()
         offset = (page - 1) * limit
@@ -1256,7 +1269,10 @@ def delete_history_item(history_id: int, current_user: User = Depends(get_curren
         ).first()
         if not item:
             raise HTTPException(status_code=404, detail="History record not found.")
-        db.delete(item)
+        db.query(ScrapeJobHistory).filter(
+            ScrapeJobHistory.user_id == current_user.id,
+            ScrapeJobHistory.job_id == item.job_id,
+        ).delete(synchronize_session=False)
         db.commit()
         return {"message": "History record deleted successfully."}
     except HTTPException:
@@ -1278,6 +1294,7 @@ def download_excel_file(
         raise HTTPException(status_code=400, detail="A scrape job ID is required.")
 
     db = SessionLocal()
+    job_status_json = None
     try:
         job = None
         history = None
@@ -1291,6 +1308,8 @@ def download_excel_file(
                     ScrapeJobHistory.job_id == job_id,
                     ScrapeJobHistory.user_id == current_user.id
                 ).first()
+            if job:
+                job_status_json = job.status_json
         else:
             job = db.query(ScrapeJob).filter(
                 ScrapeJob.user_id == current_user.id,
@@ -1301,21 +1320,67 @@ def download_excel_file(
                     ScrapeJobHistory.user_id == current_user.id,
                     ScrapeJobHistory.excel_file_path == path
                 ).first()
+            if job:
+                job_status_json = job.status_json
         stored_path = (job.excel_file_path if job else history.excel_file_path if history else None)
     finally:
         db.close()
 
-    if not stored_path:
-        raise HTTPException(status_code=404, detail="Scrape job or output not found.")
-    full_path = os.path.realpath(stored_path)
     user_root = os.path.realpath(user_job_directory(current_user.id))
-    if os.path.commonpath([user_root, full_path]) != user_root:
-        raise HTTPException(status_code=404, detail="Scrape output not found.")
-    base_name = os.path.basename(full_path)
-    if not base_name.endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Invalid file extension. Only Excel files are supported.")
-    if not os.path.isfile(full_path):
-        raise HTTPException(status_code=404, detail="Requested Excel file was not found.")
+    full_path = os.path.realpath(stored_path) if stored_path else None
+    path_is_owned = False
+    if full_path:
+        try:
+            path_is_owned = os.path.commonpath([user_root, full_path]) == user_root
+        except ValueError:
+            path_is_owned = False
+
+    if path_is_owned and os.path.isfile(full_path):
+        base_name = os.path.basename(full_path)
+        if not base_name.endswith(".xlsx"):
+            raise HTTPException(status_code=400, detail="Invalid file extension. Only Excel files are supported.")
+    else:
+        if not job_id or not job_status_json:
+            raise HTTPException(status_code=404, detail="Scrape job or output not found.")
+        try:
+            job_status = json.loads(job_status_json)
+        except (TypeError, json.JSONDecodeError):
+            job_status = {}
+        if not isinstance(job_status, dict):
+            job_status = {}
+        records = job_status.get("records")
+        if job_status.get("status") != "completed" or not isinstance(records, list) or not records:
+            raise HTTPException(
+                status_code=404,
+                detail="The Excel file is unavailable and this completed job has no saved results to rebuild it."
+            )
+
+        safe_job_id = re.sub(r"[^A-Za-z0-9_-]", "_", job_id)
+        output_dir = user_job_directory(current_user.id, safe_job_id)
+        os.makedirs(output_dir, exist_ok=True)
+        full_path = os.path.join(output_dir, f"RGPV_Result_{safe_job_id}.xlsx")
+        write_excel(records, full_path, selected_fields=job_status.get("selected_fields"))
+
+        db = SessionLocal()
+        try:
+            owned_job = db.query(ScrapeJob).filter(
+                ScrapeJob.job_id == job_id,
+                ScrapeJob.user_id == current_user.id
+            ).first()
+            if owned_job:
+                owned_job.excel_file_path = full_path
+            db.query(ScrapeJobHistory).filter(
+                ScrapeJobHistory.job_id == job_id,
+                ScrapeJobHistory.user_id == current_user.id
+            ).update({"excel_file_path": full_path}, synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        base_name = os.path.basename(full_path)
 
     return FileResponse(
         path=full_path, 

@@ -158,15 +158,26 @@ export default function HistoryPage({ onBackToDashboard, onRerunJob }) {
     info("Downloading Excel spreadsheet...");
     try {
       const res = await authFetch(`${API_BASE}/scrape/download?job_id=${encodeURIComponent(jobId)}`);
-      if (!res.ok) throw new Error('Failed to download Excel spreadsheet.');
+      if (!res.ok) {
+        const responseBody = await res.text();
+        let detail = '';
+        try {
+          detail = JSON.parse(responseBody).detail || '';
+        } catch {
+          detail = responseBody;
+        }
+        throw new Error(detail || `Failed to download Excel spreadsheet (HTTP ${res.status}).`);
+      }
       const blob = await res.blob();
+      if (blob.size === 0) throw new Error('The server returned an empty Excel file. Please retry.');
       if (Number(currentUserIdRef.current) !== Number(ownerId)) return;
       const objectUrl = window.URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = objectUrl;
       anchor.download = `RGPV_Result_${jobId}.xlsx`;
       anchor.click();
-      window.URL.revokeObjectURL(objectUrl);
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+      success('Excel spreadsheet downloaded.');
     } catch (err) {
       toastError(err.message || 'Failed to download Excel spreadsheet.');
     }
