@@ -192,12 +192,21 @@ def test_05_email_verification_flow():
     assert data["verification_required"] is True
     assert "access_token" not in data
     assert "refresh_token" not in data
-    assert client.post("/api/auth/login", json={
+    unverified_login = client.post("/api/auth/login", json={
         "email": "verifyme@testsecurity.com",
         "password": "Password123!",
-    }).status_code == 403
+    })
+    assert unverified_login.status_code == 403
+    assert "verify your email" in unverified_login.json()["detail"].lower()
 
     db = SessionLocal()
+    user = db.query(User).filter(User.email == "verifyme@testsecurity.com").first()
+    assert user is not None
+    assert user.email_verified is False
+    assert user.last_login is None
+    assert db.query(RefreshTokenSession).filter(
+        RefreshTokenSession.user_id == user.id
+    ).count() == 0
     token_rec = db.query(AuthSecurityToken).filter(
         AuthSecurityToken.email == "verifyme@testsecurity.com",
         AuthSecurityToken.token_type == "email_verification"

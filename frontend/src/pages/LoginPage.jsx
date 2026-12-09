@@ -9,6 +9,8 @@ export default function LoginPage() {
     register,
     verifyEmail,
     resendVerification,
+    verificationEmail: requiredVerificationEmail,
+    setVerificationEmail: setRequiredVerificationEmail,
     forgotPassword,
     verifyResetOtp,
     resetPassword
@@ -57,6 +59,15 @@ export default function LoginPage() {
     );
     return () => window.clearTimeout(timer);
   }, [resendCooldown]);
+
+  useEffect(() => {
+    if (!requiredVerificationEmail) return;
+    setVerificationEmail(requiredVerificationEmail);
+    setEmail(requiredVerificationEmail);
+    setVerificationOtp('');
+    setResendCooldown(0);
+    setAuthMode('verify');
+  }, [requiredVerificationEmail]);
 
   // Real-time password requirement criteria
   const passwordCriteria = {
@@ -146,6 +157,7 @@ export default function LoginPage() {
     setVerificationOtp('');
     setAuthMode('signin');
     setResendCooldown(0);
+    setRequiredVerificationEmail('');
     success('Email verified. You can now sign in.');
   };
 
@@ -199,8 +211,8 @@ export default function LoginPage() {
       setLoading(false);
       if (!result.success) {
         let rawErr = result.error || '';
-        if (rawErr.toLowerCase().includes('verify your email')) {
-          setVerificationEmail(email.trim());
+        if (result.requiresVerification) {
+          setVerificationEmail(email.trim().toLowerCase());
           setVerificationOtp('');
           setResendCooldown(0);
           setAuthMode('verify');

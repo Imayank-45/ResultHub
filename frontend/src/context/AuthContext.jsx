@@ -17,6 +17,7 @@ export const AuthProvider = ({ children }) => {
 
   const [loading, setLoading] = useState(true);
   const [showExpiryModal, setShowExpiryModal] = useState(false);
+  const [verificationEmail, setVerificationEmail] = useState('');
 
   // Storage selection helper based on rememberMe flag
   const saveAuthData = (accessToken, refToken, userData, rememberMe, preserveAuthEpoch = false) => {
@@ -36,6 +37,7 @@ export const AuthProvider = ({ children }) => {
     setRefreshToken(null);
     setUser(null);
     setShowExpiryModal(false);
+    setVerificationEmail('');
   }, []);
 
   // Authenticated fetch wrapper
@@ -65,6 +67,18 @@ export const AuthProvider = ({ children }) => {
       }
     }
 
+    if (response.status === 403 && requestEpoch === authEpochRef.current) {
+      const errorData = await response.clone().json().catch(() => ({}));
+      const detail = typeof errorData.detail === 'string' ? errorData.detail : '';
+      if (detail.toLowerCase().includes('verify your email')) {
+        const accountEmail = loadTabAuthData()?.user?.email || '';
+        clearAuthData();
+        if (accountEmail && !accountEmail.endsWith('@mobile.resultai')) {
+          setVerificationEmail(accountEmail);
+        }
+      }
+    }
+
     if (response.status === 401 && requestEpoch === authEpochRef.current) clearAuthData();
 
     return response;
@@ -88,6 +102,18 @@ export const AuthProvider = ({ children }) => {
 
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        if (
+          response.status === 403 &&
+          typeof data.detail === 'string' &&
+          data.detail.toLowerCase().includes('verify your email')
+        ) {
+          setVerificationEmail(identifier.trim());
+          return {
+            success: false,
+            requiresVerification: true,
+            error: data.detail,
+          };
+        }
         if (response.status === 401 || response.status === 400) {
           throw new Error(data.detail || 'Invalid email/mobile or password.');
         }
@@ -98,6 +124,7 @@ export const AuthProvider = ({ children }) => {
       }
 
       saveAuthData(data.access_token, data.refresh_token, data.user, rememberMe);
+      setVerificationEmail('');
       return { success: true, user: data.user };
     } catch (err) {
       let msg = err.message || 'Unable to sign in right now. Please try again.';
@@ -130,6 +157,7 @@ export const AuthProvider = ({ children }) => {
       }
 
       if (data.verification_required) {
+        setVerificationEmail(data.email || identifier.trim());
         return {
           success: true,
           requiresVerification: true,
@@ -139,6 +167,7 @@ export const AuthProvider = ({ children }) => {
       }
 
       saveAuthData(data.access_token, data.refresh_token, data.user, rememberMe);
+      setVerificationEmail('');
       return { success: true, user: data.user };
     } catch (err) {
       let msg = err.message || 'Registration failed';
@@ -354,22 +383,29 @@ export const AuthProvider = ({ children }) => {
     const initAuth = async () => {
       const requestEpoch = authEpochRef.current;
       const activeToken = token || loadTabAuthData()?.accessToken;
-      if (activeToken) {
-        try {
-          const res = await authFetch(`${API_BASE}/auth/me`);
-          if (requestEpoch !== authEpochRef.current) return;
-          if (res.ok) {
-            const meData = await res.json();
+      try {
+        if (activeToken) {
+          try {
+            const res = await authFetch(`${API_BASE}/auth/me`);
             if (requestEpoch !== authEpochRef.current) return;
-            setUser(meData.user);
-          } else {
-            clearAuthData();
+            if (res.ok) {
+              const meData = await res.json();
+              if (requestEpoch !== authEpochRef.current) return;
+              setUser(meData.user);
+            } else {
+              const errorData = await res.clone().json().catch(() => ({}));
+              const detail = typeof errorData.detail === 'string' ? errorData.detail : '';
+              if (!detail.toLowerCase().includes('verify your email')) {
+                clearAuthData();
+              }
+            }
+          } catch (e) {
+            console.error("Init auth failed:", e);
           }
-        } catch (e) {
-          console.error("Init auth failed:", e);
         }
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     };
 
     initAuth();
@@ -411,6 +447,8 @@ export const AuthProvider = ({ children }) => {
 
   const value = {
     user,
+    verificationEmail,
+    setVerificationEmail,
     token,
     loading,
     isAuthenticated: !!token && !!user,
