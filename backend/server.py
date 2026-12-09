@@ -36,44 +36,18 @@ from backend.subject_marks_router import router as subject_marks_router
 
 
 # Import Database & Auth modules
-from sqlalchemy import func, text
+from sqlalchemy import func, inspect, text
 from backend.db.database import Base, engine, SessionLocal
+from backend.db.migrations import migrate_legacy_columns
 from backend.db.models import User, ScrapeJob, ScrapeJobHistory
 from backend.db.auth import get_password_hash, get_current_user, decode_token, SECRET_KEY
 from backend.auth_router import auth_router
 
 Base.metadata.create_all(bind=engine)
-with engine.connect() as conn:
-    try:
-        conn.execute(text("ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT 1"))
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute(text("ALTER TABLE mid_sem_student_marks ADD COLUMN absence_type VARCHAR(30)"))
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute(text("ALTER TABLE mid_sem_subjects ADD COLUMN mst_enabled BOOLEAN DEFAULT 1"))
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute(text("ALTER TABLE mid_sem_subjects ADD COLUMN is_elective BOOLEAN DEFAULT 0"))
-        conn.commit()
-    except Exception:
-        pass
-    try:
-        conn.execute(text("ALTER TABLE mid_sem_subjects ADD COLUMN updated_at DATETIME"))
-        conn.commit()
-    except Exception:
-        pass
-    try:
+migrate_legacy_columns(engine)
+with engine.begin() as conn:
+    if "mid_sem_subjects" in inspect(conn).get_table_names():
         conn.execute(text("DELETE FROM mid_sem_subjects WHERE branch = 'CSBS' AND subject_code NOT LIKE 'CB%'"))
-        conn.commit()
-    except Exception:
-        pass
 
 # Initialize FastAPI
 app = FastAPI(title="ResultAI API", version="1.0.0")
