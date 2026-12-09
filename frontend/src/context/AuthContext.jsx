@@ -129,6 +129,15 @@ export const AuthProvider = ({ children }) => {
         throw new Error(data.detail || 'Registration failed. Please try again.');
       }
 
+      if (data.verification_required) {
+        return {
+          success: true,
+          requiresVerification: true,
+          email: data.email,
+          message: data.message,
+        };
+      }
+
       saveAuthData(data.access_token, data.refresh_token, data.user, rememberMe);
       return { success: true, user: data.user };
     } catch (err) {
@@ -236,7 +245,13 @@ export const AuthProvider = ({ children }) => {
         body: JSON.stringify({ email })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to resend verification code');
+      if (!res.ok) {
+        return {
+          success: false,
+          error: data.detail || 'Failed to resend verification code',
+          retryAfterSeconds: Number(res.headers.get('Retry-After')) || 0,
+        };
+      }
       return { success: true, message: data.message };
     } catch (err) {
       return { success: false, error: err.message };

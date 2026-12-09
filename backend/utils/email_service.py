@@ -1,10 +1,19 @@
+import json
+import logging
 import os
 import smtplib
-from email.mime.text import MIMEText
+from http.client import HTTPException as HTTPClientException
 from email.mime.multipart import MIMEMultipart
-import logging
+from email.mime.text import MIMEText
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from backend.utils.env_loader import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger("result_ai.email_service")
+
 
 class EmailService:
     def __init__(self):
@@ -15,90 +24,129 @@ class EmailService:
         self.smtp_from = os.getenv("SMTP_FROM", "ResultAI <noreply@resultai.com>")
         self.smtp_tls = os.getenv("SMTP_TLS", "true").lower() in ("true", "1", "yes")
 
-    def _is_configured(self) -> bool:
+    def _smtp_is_configured(self) -> bool:
         return bool(self.smtp_host and self.smtp_user and self.smtp_password)
 
-    def _log_dev_otp(self, otp_type: str, to_email: str, otp_code: str) -> None:
-        """Log OTP generation in development mode without exposing the actual code.
-        Uses logger.debug to indicate an OTP was generated for the recipient.
-        """
-        logger.debug(f"[DEV OTP] {otp_type} generated for {to_email} (code hidden)" )
+    def _send_with_resend(
+        self, to_email: str, subject: str, body_html: str, body_text: str
+    ) -> bool:
+        api_key = os.getenv("RESEND_API_KEY", "").strip()
+        if not api_key:
+            return False
 
-    def _send_raw_email(self, to_email: str, subject: str, body_html: str, body_text: str, otp_type: str = "OTP", otp_code: str = ""):
-        if not self._is_configured():
-            # Development fallback: log that email would have been sent without exposing OTPs.
-            if otp_code:
-                self._log_dev_otp(otp_type, to_email, otp_code)
-            logger.info(f"[EmailService DEV] SMTP not configured. Skipping actual send to {to_email}. Subject: {subject}")
-            return True
-
+        payload = {
+            "from": os.getenv("MAIL_FROM", "onboarding@resend.dev").strip(),
+            "to": [to_email],
+            "subject": subject,
+            "html": body_html,
+            "text": body_text,
+        }
+        request = Request(
+            "https://api.resend.com/emails",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
         try:
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = subject
-            msg["From"] = self.smtp_from
-            msg["To"] = to_email
+            with urlopen(request, timeout=10) as response:
+                if 200 <= response.status < 300:
+                    return True
+                logger.error("Resend email request failed with HTTP %s.", response.status)
+        except HTTPError as exc:
+            logger.error("Resend email request failed with HTTP %s.", exc.code)
+        except (URLError, TimeoutError, OSError, HTTPClientException) as exc:
+            logger.error("Resend email request failed (%s).", type(exc).__name__)
+        return False
 
-            part_text = MIMEText(body_text, "plain")
-            part_html = MIMEText(body_html, "html")
+    def _send_with_smtp(
+        self, to_email: str, subject: str, body_html: str, body_text: str
+    ) -> bool:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = self.smtp_from
+        msg["To"] = to_email
+        msg.attach(MIMEText(body_text, "plain"))
+        msg.attach(MIMEText(body_html, "html"))
 
-            msg.attach(part_text)
-            msg.attach(part_html)
-
+        server = None
+        try:
             server = smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=10)
             if self.smtp_tls:
                 server.starttls()
             server.login(self.smtp_user, self.smtp_password)
             server.sendmail(self.smtp_from, [to_email], msg.as_string())
-            server.quit()
-            logger.info(f"[EmailService] Email successfully sent to {to_email}")
             return True
-        except Exception as e:
-            logger.error(f"[EmailService ERROR] Failed to send email to {to_email}: {e}")
-            if otp_code:
-                self._log_dev_otp(otp_type, to_email, otp_code)
-            else:
-                logger.debug(f"[EmailService DEV FALLBACK] TO: {to_email} | SUBJECT: {subject}")
-                logger.debug(f"[EmailService DEV FALLBACK] BODY TEXT:\n{body_text}")
+        except (smtplib.SMTPException, OSError) as exc:
+            logger.error("SMTP email request failed (%s).", type(exc).__name__)
             return False
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except (smtplib.SMTPException, OSError):
+                    try:
+                        server.close()
+                    except OSError as exc:
+                        logger.warning(
+                            "SMTP connection cleanup failed (%s).",
+                            type(exc).__name__,
+                        )
+
+    def _send_raw_email(
+        self, to_email: str, subject: str, body_html: str, body_text: str
+    ) -> bool:
+        if os.getenv("RESEND_API_KEY", "").strip():
+            return self._send_with_resend(to_email, subject, body_html, body_text)
+        if self._smtp_is_configured():
+            return self._send_with_smtp(to_email, subject, body_html, body_text)
+
+        logger.error("Email delivery is not configured.")
+        return False
+
+    def _otp_email(self, to_email: str, otp_code: str, purpose: str) -> bool:
+        is_verification = purpose == "Email Verification"
+        subject = (
+            "Verify Your ResultAI Account - OTP Code"
+            if is_verification
+            else "Reset Your ResultAI Password - OTP Code"
+        )
+        heading = (
+            "ResultAI Account Verification"
+            if is_verification
+            else "Password Reset Request"
+        )
+        instruction = (
+            "Use this code to verify your email address:"
+            if is_verification
+            else "Use this code to reset your password:"
+        )
+        body_text = (
+            f"{heading}\n\n{instruction}\n{otp_code}\n"
+            "This code is valid for 10 minutes. Do not share it with anyone."
+        )
+        accent = "#38bdf8" if is_verification else "#f43f5e"
+        body_html = f"""
+        <html>
+          <body style="font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px;">
+            <div style="max-width: 500px; margin: auto; background: #1e293b; border-radius: 12px; padding: 30px; text-align: center;">
+              <h2 style="color: {accent};">{heading}</h2>
+              <p>{instruction}</p>
+              <p style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: {accent};">{otp_code}</p>
+              <p>This code expires in 10 minutes. Do not share it with anyone.</p>
+            </div>
+          </body>
+        </html>
+        """
+        return self._send_raw_email(to_email, subject, body_html, body_text)
 
     def send_verification_email(self, to_email: str, otp_code: str) -> bool:
-        subject = "Verify Your ResultAI Account - OTP Code"
-        body_text = f"Welcome to ResultAI!\n\nYour 6-digit email verification OTP code is: {otp_code}\nThis code is valid for 15 minutes.\n\nIf you did not request this, please ignore this email."
-        body_html = f"""
-        <html>
-            <body style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0f172a; color: #f8fafc; padding: 20px;">
-                <div style="max-width: 500px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 30px; border: 1px solid #334155; text-align: center;">
-                    <h2 style="color: #38bdf8; margin-top: 0;">ResultAI Account Verification</h2>
-                    <p style="color: #94a3b8;">Use the verification code below to verify your email address:</p>
-                    <div style="background: #0f172a; border-radius: 8px; padding: 15px; margin: 20px 0; font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8; border: 1px dashed #0284c7;">
-                        {otp_code}
-                    </div>
-                    <p style="color: #64748b; font-size: 14px;">This OTP is valid for 15 minutes. Do not share this code with anyone.</p>
-                </div>
-            </body>
-        </html>
-        """
-        return self._send_raw_email(to_email, subject, body_html, body_text, otp_type="Email Verification", otp_code=otp_code)
+        return self._otp_email(to_email, otp_code, "Email Verification")
 
     def send_password_reset_email(self, to_email: str, otp_code: str) -> bool:
-        subject = "Reset Your ResultAI Password - OTP Code"
-        body_text = f"ResultAI Password Reset Request\n\nYour 6-digit password reset OTP code is: {otp_code}\nThis code is valid for 15 minutes.\n\nIf you did not request a password reset, please secure your account immediately."
-        body_html = f"""
-        <html>
-            <body style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #0f172a; color: #f8fafc; padding: 20px;">
-                <div style="max-width: 500px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 30px; border: 1px solid #334155; text-align: center;">
-                    <h2 style="color: #f43f5e; margin-top: 0;">Password Reset Request</h2>
-                    <p style="color: #94a3b8;">You requested to reset your password. Use the OTP code below:</p>
-                    <div style="background: #0f172a; border-radius: 8px; padding: 15px; margin: 20px 0; font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #f43f5e; border: 1px dashed #e11d48;">
-                        {otp_code}
-                    </div>
-                    <p style="color: #64748b; font-size: 14px;">This OTP is valid for 15 minutes. If you did not request this reset, you can safely ignore this email.</p>
-                </div>
-            </body>
-        </html>
-        """
-        return self._send_raw_email(to_email, subject, body_html, body_text, otp_type="Password Reset", otp_code=otp_code)
+        return self._otp_email(to_email, otp_code, "Password Reset")
 
 
-# Singleton instance
 email_service = EmailService()

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -7,6 +7,8 @@ export default function LoginPage() {
   const {
     login,
     register,
+    verifyEmail,
+    resendVerification,
     forgotPassword,
     verifyResetOtp,
     resetPassword
@@ -15,6 +17,9 @@ export default function LoginPage() {
 
   // Primary mode: 'signin' | 'signup'
   const [authMode, setAuthMode] = useState('signin');
+  const [verificationEmail, setVerificationEmail] = useState('');
+  const [verificationOtp, setVerificationOtp] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
 
   // Form fields
   const [email, setEmail] = useState('');
@@ -43,6 +48,15 @@ export default function LoginPage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [forgotLoading, setForgotLoading] = useState(false);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return undefined;
+    const timer = window.setTimeout(
+      () => setResendCooldown((remaining) => Math.max(0, remaining - 1)),
+      1000
+    );
+    return () => window.clearTimeout(timer);
+  }, [resendCooldown]);
 
   // Real-time password requirement criteria
   const passwordCriteria = {
@@ -112,6 +126,45 @@ export default function LoginPage() {
     setFormServerError(null);
   };
 
+  const handleVerifyEmail = async (e) => {
+    e.preventDefault();
+    if (!/^\d{6}$/.test(verificationOtp)) {
+      toastError('Please enter the 6-digit verification code.');
+      return;
+    }
+
+    setLoading(true);
+    const result = await verifyEmail(verificationEmail, verificationOtp);
+    setLoading(false);
+    if (!result.success) {
+      toastError(result.error || 'Email verification failed.');
+      return;
+    }
+
+    setEmail(verificationEmail);
+    setPassword('');
+    setVerificationOtp('');
+    setAuthMode('signin');
+    setResendCooldown(0);
+    success('Email verified. You can now sign in.');
+  };
+
+  const handleResendVerification = async () => {
+    if (resendCooldown > 0 || loading) return;
+    setLoading(true);
+    const result = await resendVerification(verificationEmail);
+    setLoading(false);
+    if (!result.success) {
+      if (result.retryAfterSeconds > 0) {
+        setResendCooldown(result.retryAfterSeconds);
+      }
+      toastError(result.error || 'Could not resend the verification code.');
+      return;
+    }
+    setResendCooldown(60);
+    info('If the account is still unverified, a new code has been sent.');
+  };
+
   // Submit Handler
   const handleSubmit = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -146,7 +199,12 @@ export default function LoginPage() {
       setLoading(false);
       if (!result.success) {
         let rawErr = result.error || '';
-        if (rawErr.toLowerCase().includes('connect') || rawErr.toLowerCase().includes('network') || rawErr.toLowerCase().includes('server')) {
+        if (rawErr.toLowerCase().includes('verify your email')) {
+          setVerificationEmail(email.trim());
+          setVerificationOtp('');
+          setResendCooldown(0);
+          setAuthMode('verify');
+        } else if (rawErr.toLowerCase().includes('connect') || rawErr.toLowerCase().includes('network') || rawErr.toLowerCase().includes('server')) {
           setFormServerError({
             title: 'Unable to sign in right now. Please try again.',
             sub: ''
@@ -168,7 +226,13 @@ export default function LoginPage() {
 
       if (!result.success) {
         let errStr = result.error || '';
-        if (errStr.toLowerCase().includes('already exists') || errStr.toLowerCase().includes('registered')) {
+        if (errStr.toLowerCase().includes('verification email could not be sent')) {
+          setVerificationEmail(email.trim().toLowerCase());
+          setVerificationOtp('');
+          setResendCooldown(0);
+          setAuthMode('verify');
+          toastError(errStr);
+        } else if (errStr.toLowerCase().includes('already exists') || errStr.toLowerCase().includes('registered')) {
           setFormServerError({
             title: 'Account already exists',
             sub: 'Try signing in instead.',
@@ -178,8 +242,16 @@ export default function LoginPage() {
           toastError(errStr || 'Registration failed. Please try again.');
         }
       } else {
-        const userName = result.user?.name || name || 'User';
-        success(`Welcome to ResultAI, ${userName}! 🎉`, { title: 'Account created successfully' });
+        if (result.requiresVerification) {
+          setVerificationEmail(result.email || email.trim().toLowerCase());
+          setVerificationOtp('');
+          setResendCooldown(60);
+          setAuthMode('verify');
+          info('Enter the verification code sent to your email.');
+        } else {
+          const userName = result.user?.name || name || 'User';
+          success(`Welcome to ResultAI, ${userName}! 🎉`, { title: 'Account created successfully' });
+        }
       }
     }
   };
@@ -299,18 +371,20 @@ export default function LoginPage() {
             className="login-header-text"
           >
             <h1 className="login-title">
-              {authMode === 'signin' ? 'Welcome to ResultAI' : 'Create Your Account'}
+              {authMode === 'signin' && 'Welcome to ResultAI'}
+              {authMode === 'signup' && 'Create Your Account'}
+              {authMode === 'verify' && 'Verify Your Email'}
             </h1>
             <p className="login-subtitle">
-              {authMode === 'signin'
-                ? 'Your intelligent platform for academic result automation'
-                : 'Join ResultAI to experience automated result analysis & reports'}
+              {authMode === 'signin' && 'Your intelligent platform for academic result automation'}
+              {authMode === 'signup' && 'Join ResultAI to experience automated result analysis & reports'}
+              {authMode === 'verify' && `Enter the 6-digit code sent to ${verificationEmail}.`}
             </p>
           </motion.div>
         </div>
 
         {/* Sign In vs Create Account Mode Switcher */}
-        <motion.div
+        {authMode !== 'verify' && <motion.div
           initial={{ opacity: 0, y: 6 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.2, duration: 0.3 }}
@@ -344,7 +418,7 @@ export default function LoginPage() {
             )}
             <span className="login-tab-text">Create Account</span>
           </button>
-        </motion.div>
+        </motion.div>}
 
         {/* Global Form Server Error Banner */}
         <AnimatePresence>
@@ -381,7 +455,63 @@ export default function LoginPage() {
 
         {/* Dynamic Form Area */}
         <AnimatePresence mode="wait">
-          {authMode === 'signin' ? (
+          {authMode === 'verify' ? (
+            <motion.form
+              key="verify-email-form"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.22 }}
+              onSubmit={handleVerifyEmail}
+              className="login-form"
+              noValidate
+            >
+              <div className="login-field">
+                <label htmlFor="verification-otp" className="login-label">6-Digit Verification Code</label>
+                <input
+                  id="verification-otp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]*"
+                  maxLength={6}
+                  value={verificationOtp}
+                  onChange={(e) => setVerificationOtp(e.target.value.replace(/\D/g, ''))}
+                  placeholder="123456"
+                  required
+                  autoFocus
+                  className="login-input otp-styled-input"
+                />
+              </div>
+              <motion.button
+                whileHover={!loading ? { scale: 1.012 } : {}}
+                whileTap={!loading ? { scale: 0.988 } : {}}
+                type="submit"
+                disabled={loading}
+                className="login-submit-btn"
+              >
+                {loading ? 'Verifying...' : 'Verify Email'}
+              </motion.button>
+              <button
+                type="button"
+                className="login-secondary-action-btn"
+                onClick={handleResendVerification}
+                disabled={loading || resendCooldown > 0}
+              >
+                {resendCooldown > 0
+                  ? `Resend code in ${resendCooldown}s`
+                  : loading ? 'Sending...' : 'Resend verification code'}
+              </button>
+              <button
+                type="button"
+                className="login-secondary-action-btn"
+                onClick={() => handleSwitchMode('signin')}
+                disabled={loading}
+              >
+                Back to Sign In
+              </button>
+            </motion.form>
+          ) : authMode === 'signin' ? (
             <motion.form
               key="signin-form"
               initial={{ opacity: 0, x: -10 }}

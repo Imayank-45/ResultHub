@@ -1,33 +1,71 @@
 import os
 import sys
 import time
+from datetime import datetime, timedelta
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 # Ensure root directory is on sys.path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from backend.server import app
-from backend.db.database import Base, engine, SessionLocal
+from backend.auth_router import auth_router, email_service
+from backend.db.database import Base, get_db
 from backend.db.models import User, RefreshTokenSession, AuthSecurityToken
-from backend.db.auth import get_password_hash, hash_token
+from backend.db.auth import (
+    create_access_token,
+    create_refresh_token,
+    create_refresh_token_session,
+    get_password_hash,
+    hash_token,
+)
 from backend.utils.rate_limiter import login_rate_limiter
 
+app = FastAPI()
+app.include_router(auth_router)
 client = TestClient(app)
+SessionLocal = None
 
 @pytest.fixture(autouse=True)
-def setup_db():
+def setup_db(tmp_path, monkeypatch):
+    global SessionLocal
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'auth_security.sqlite'}",
+        connect_args={"check_same_thread": False},
+    )
     Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    # Clean test users
-    db.query(AuthSecurityToken).delete()
-    db.query(RefreshTokenSession).delete()
-    db.query(User).filter(User.email.like("%@testsecurity.com")).delete()
-    db.commit()
-    db.close()
+    test_session = sessionmaker(bind=engine)
+    SessionLocal = test_session
+    sent_otps = {}
+
+    def override_get_db():
+        db = test_session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.state.sent_otps = sent_otps
+    monkeypatch.setattr(
+        email_service,
+        "send_verification_email",
+        lambda email, otp: sent_otps.__setitem__((email, "email_verification"), otp) is None,
+    )
+    monkeypatch.setattr(
+        email_service,
+        "send_password_reset_email",
+        lambda email, otp: sent_otps.__setitem__((email, "password_reset"), otp) is None,
+    )
+    login_rate_limiter._failed_attempts.clear()
     yield
+    app.dependency_overrides.clear()
+    engine.dispose()
+    login_rate_limiter._failed_attempts.clear()
 
 def test_01_rate_limiting_login_brute_force():
     """Verify that 5 failed attempts trigger HTTP 429 Too Many Requests."""
@@ -143,36 +181,73 @@ def test_04_logout_all_devices():
 
 
 def test_05_email_verification_flow():
-    """Verify registration sends OTP code and verify-email marks email_verified=True."""
+    """Email registration stays unauthenticated until its one-time OTP is verified."""
     reg_resp = client.post("/api/auth/register", json={
         "name": "Verify Me User",
         "email": "verifyme@testsecurity.com",
         "password": "Password123!"
     })
     assert reg_resp.status_code == 200
-    user_data = reg_resp.json()["user"]
-    assert user_data["email_verified"] is False
+    data = reg_resp.json()
+    assert data["verification_required"] is True
+    assert "access_token" not in data
+    assert "refresh_token" not in data
+    assert client.post("/api/auth/login", json={
+        "email": "verifyme@testsecurity.com",
+        "password": "Password123!",
+    }).status_code == 403
 
-    # Get OTP code from DB
     db = SessionLocal()
     token_rec = db.query(AuthSecurityToken).filter(
         AuthSecurityToken.email == "verifyme@testsecurity.com",
         AuthSecurityToken.token_type == "email_verification"
     ).first()
     assert token_rec is not None
-    otp_code = token_rec.otp_code
+    assert token_rec.otp_code is None
     db.close()
+    otp_code = app.state.sent_otps[("verifyme@testsecurity.com", "email_verification")]
 
-    # Submit verification
     v_resp = client.post("/api/auth/verify-email", json={"email": "verifyme@testsecurity.com", "otp": otp_code})
     assert v_resp.status_code == 200
     assert "verified successfully" in v_resp.json()["message"].lower()
 
-    # Verify user object now shows email_verified=True
     db = SessionLocal()
     u = db.query(User).filter(User.email == "verifyme@testsecurity.com").first()
     assert u.email_verified is True
     db.close()
+    assert client.post("/api/auth/login", json={
+        "email": "verifyme@testsecurity.com",
+        "password": "Password123!",
+    }).status_code == 200
+
+
+def test_unverified_user_cannot_use_access_or_refresh_tokens():
+    email = "protectedotp@testsecurity.com"
+    client.post("/api/auth/register", json={
+        "name": "Protected OTP User",
+        "email": email,
+        "password": "Password123!",
+    })
+
+    db = SessionLocal()
+    user = db.query(User).filter(User.email == email).first()
+    access_token = create_access_token({"sub": str(user.id), "email": email})
+    refresh_token = create_refresh_token({"sub": str(user.id)})
+    create_refresh_token_session(
+        db=db,
+        user_id=user.id,
+        refresh_token=refresh_token,
+    )
+    db.close()
+
+    assert client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {access_token}"},
+    ).status_code == 403
+    assert client.post(
+        "/api/auth/refresh",
+        json={"refresh_token": refresh_token},
+    ).status_code == 403
 
 
 def test_06_forgot_password_and_otp_reset_flow():
@@ -196,7 +271,7 @@ def test_06_forgot_password_and_otp_reset_flow():
     forgot_resp = client.post("/api/auth/forgot-password", json={"email": "forgotpwd@testsecurity.com"})
     assert forgot_resp.status_code == 200
 
-    # 3. Retrieve OTP from DB
+    # 3. OTP is sent through the mail service and only its hash is persisted.
     db = SessionLocal()
     token_rec = db.query(AuthSecurityToken).filter(
         AuthSecurityToken.email == "forgotpwd@testsecurity.com",
@@ -204,8 +279,9 @@ def test_06_forgot_password_and_otp_reset_flow():
         AuthSecurityToken.is_used == False
     ).order_by(AuthSecurityToken.created_at.desc()).first()
     assert token_rec is not None
-    otp_code = token_rec.otp_code
+    assert token_rec.otp_code is None
     db.close()
+    otp_code = app.state.sent_otps[("forgotpwd@testsecurity.com", "password_reset")]
 
     # 4. Verify OTP
     v_otp_resp = client.post("/api/auth/verify-reset-otp", json={"email": "forgotpwd@testsecurity.com", "otp": otp_code})
@@ -232,3 +308,135 @@ def test_06_forgot_password_and_otp_reset_flow():
     # 8. Login with new password must succeed
     new_login = client.post("/api/auth/login", json={"email": "forgotpwd@testsecurity.com", "password": "NewPassword999!"})
     assert new_login.status_code == 200
+
+
+def test_email_otp_expires_and_locks_after_five_incorrect_attempts():
+    expired_email = "expiredotp@testsecurity.com"
+    client.post("/api/auth/register", json={
+        "name": "Expired OTP User",
+        "email": expired_email,
+        "password": "Password123!",
+    })
+    db = SessionLocal()
+    expired_token = db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == expired_email,
+        AuthSecurityToken.token_type == "email_verification",
+    ).first()
+    expired_token.expires_at = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
+    db.close()
+    assert client.post("/api/auth/verify-email", json={
+        "email": expired_email,
+        "otp": app.state.sent_otps[(expired_email, "email_verification")],
+    }).status_code == 400
+
+    locked_email = "lockedotp@testsecurity.com"
+    client.post("/api/auth/register", json={
+        "name": "Locked OTP User",
+        "email": locked_email,
+        "password": "Password123!",
+    })
+    for _ in range(5):
+        response = client.post("/api/auth/verify-email", json={
+            "email": locked_email,
+            "otp": "000000",
+        })
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid OTP code. Please check and try again."
+
+    locked_response = client.post("/api/auth/verify-email", json={
+        "email": locked_email,
+        "otp": app.state.sent_otps[(locked_email, "email_verification")],
+    })
+    assert locked_response.status_code == 400
+    assert "Maximum verification attempts" in locked_response.json()["detail"]
+
+
+def test_resend_cooldown_invalidates_previous_code_and_otp_is_single_use():
+    email = "resendotp@testsecurity.com"
+    client.post("/api/auth/register", json={
+        "name": "Resend OTP User",
+        "email": email,
+        "password": "Password123!",
+    })
+    original_code = app.state.sent_otps[(email, "email_verification")]
+    assert client.post("/api/auth/resend-verification", json={"email": email}).status_code == 429
+
+    db = SessionLocal()
+    original_token = db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == email,
+        AuthSecurityToken.token_type == "email_verification",
+    ).first()
+    original_token.created_at = datetime.utcnow() - timedelta(seconds=61)
+    db.commit()
+    db.close()
+
+    resend = client.post("/api/auth/resend-verification", json={"email": email})
+    assert resend.status_code == 200
+    replacement_code = app.state.sent_otps[(email, "email_verification")]
+    assert replacement_code != original_code
+    assert client.post("/api/auth/verify-email", json={
+        "email": email,
+        "otp": original_code,
+    }).status_code == 400
+
+    assert client.post("/api/auth/verify-email", json={
+        "email": email,
+        "otp": replacement_code,
+    }).status_code == 200
+    assert client.post("/api/auth/verify-email", json={
+        "email": email,
+        "otp": replacement_code,
+    }).status_code == 400
+
+
+def test_failed_registration_email_leaves_account_retryable(monkeypatch):
+    email = "retryemail@testsecurity.com"
+    monkeypatch.setattr(email_service, "send_verification_email", lambda _email, _otp: False)
+    response = client.post("/api/auth/register", json={
+        "name": "Retry Email User",
+        "email": email,
+        "password": "Password123!",
+    })
+    assert response.status_code == 503
+    assert "could not be sent" in response.json()["detail"]
+    assert "access_token" not in response.json()
+
+    db = SessionLocal()
+    user = db.query(User).filter(User.email == email).first()
+    assert user is not None
+    assert user.email_verified is False
+    assert db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == email,
+        AuthSecurityToken.token_type == "email_verification",
+    ).count() == 0
+    db.close()
+
+    monkeypatch.setattr(
+        email_service,
+        "send_verification_email",
+        lambda target, otp: app.state.sent_otps.__setitem__(
+            (target, "email_verification"), otp
+        ) is None,
+    )
+    retry = client.post("/api/auth/resend-verification", json={"email": email})
+    assert retry.status_code == 200
+    assert client.post("/api/auth/verify-email", json={
+        "email": email,
+        "otp": app.state.sent_otps[(email, "email_verification")],
+    }).status_code == 200
+
+
+def test_mobile_account_registration_and_login_remain_supported():
+    registration = client.post("/api/auth/register", json={
+        "name": "Mobile Login User",
+        "phone": "+15551234567",
+        "password": "Password123!",
+    })
+    assert registration.status_code == 200
+    assert "access_token" in registration.json()
+    assert registration.json()["user"]["email_verified"] is True
+    assert client.post("/api/auth/login", json={
+        "phone": "+15551234567",
+        "password": "Password123!",
+    }).status_code == 200

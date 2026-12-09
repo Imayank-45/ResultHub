@@ -1,7 +1,8 @@
-import secrets
 import hashlib
+import hmac
+import secrets
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 import logging
 
@@ -83,6 +84,96 @@ def generate_otp_code() -> str:
     return f"{secrets.randbelow(900000) + 100000}"
 
 
+def hash_otp_code(otp_code: str) -> str:
+    """Hash low-entropy OTPs with a server-side key to prevent offline guessing."""
+    return hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        otp_code.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+OTP_EXPIRY = timedelta(minutes=10)
+OTP_RESEND_COOLDOWN = timedelta(seconds=60)
+MAX_OTP_ATTEMPTS = 5
+
+
+def _store_email_otp(
+    db: Session, user: User, token_type: str, otp_code: str
+) -> AuthSecurityToken:
+    db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == user.email,
+        AuthSecurityToken.token_type == token_type,
+    ).update(
+        {AuthSecurityToken.is_used: True, AuthSecurityToken.otp_code: None},
+        synchronize_session=False,
+    )
+    if token_type == "password_reset":
+        db.query(AuthSecurityToken).filter(
+            AuthSecurityToken.email == user.email,
+            AuthSecurityToken.token_type == "password_reset_token",
+        ).update(
+            {AuthSecurityToken.is_used: True, AuthSecurityToken.otp_code: None},
+            synchronize_session=False,
+        )
+
+    token = AuthSecurityToken(
+        user_id=user.id,
+        email=user.email,
+        token_hash=hash_otp_code(otp_code),
+        token_type=token_type,
+        expires_at=datetime.utcnow() + OTP_EXPIRY,
+        is_used=False,
+        attempts=0,
+    )
+    db.add(token)
+    db.commit()
+    db.refresh(token)
+    return token
+
+
+def _check_otp_resend_cooldown(db: Session, email: str, token_type: str) -> None:
+    latest = (
+        db.query(AuthSecurityToken)
+        .filter(
+            AuthSecurityToken.email == email,
+            AuthSecurityToken.token_type == token_type,
+        )
+        .order_by(AuthSecurityToken.created_at.desc())
+        .first()
+    )
+    if not latest:
+        return
+
+    elapsed = datetime.utcnow() - latest.created_at
+    remaining = OTP_RESEND_COOLDOWN - elapsed
+    if remaining.total_seconds() > 0:
+        seconds = int(remaining.total_seconds()) + 1
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Please wait {seconds} seconds before requesting another code.",
+            headers={"Retry-After": str(seconds)},
+        )
+
+
+def _send_otp_or_remove(
+    db: Session,
+    token: AuthSecurityToken,
+    sender: Callable[[str, str], bool],
+    email: str,
+    otp_code: str,
+    failure_message: str,
+) -> None:
+    if sender(email, otp_code):
+        return
+    db.delete(token)
+    db.commit()
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=failure_message,
+    )
+
+
 @auth_router.post("/login", response_model=TokenResponse)
 def login(login_req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     """Authenticate user with rate-limiting, record login history, and issue refresh token session."""
@@ -117,6 +208,12 @@ def login(login_req: LoginRequest, request: Request, db: Session = Depends(get_d
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is deactivated. Please contact administrator."
+        )
+
+    if not user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before signing in.",
         )
 
     # Reset rate limiter failed attempts on success
@@ -168,16 +265,24 @@ def login(login_req: LoginRequest, request: Request, db: Session = Depends(get_d
 def send_mobile_otp(req: SendMobileOtpRequest, db: Session = Depends(get_db)):
     """Generate and dispatch a 6-digit verification code to the provided mobile number."""
     phone_clean = req.phone.strip()
+    target_email = f"{phone_clean}@mobile.resultai"
+    _check_otp_resend_cooldown(db, target_email, "mobile_verification")
     otp_code = generate_otp_code()
-    otp_hash = hash_token(otp_code)
 
+    db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == target_email,
+        AuthSecurityToken.token_type == "mobile_verification",
+    ).update(
+        {AuthSecurityToken.is_used: True, AuthSecurityToken.otp_code: None},
+        synchronize_session=False,
+    )
     auth_token = AuthSecurityToken(
-        email=f"{phone_clean}@mobile.resultai",
-        token_hash=otp_hash,
+        email=target_email,
+        token_hash=hash_otp_code(otp_code),
         token_type="mobile_verification",
-        otp_code=otp_code,
-        expires_at=datetime.utcnow() + timedelta(minutes=10),
-        is_used=False
+        expires_at=datetime.utcnow() + OTP_EXPIRY,
+        is_used=False,
+        attempts=0,
     )
     db.add(auth_token)
     db.commit()
@@ -200,6 +305,7 @@ def verify_mobile_otp(req: VerifyMobileOtpRequest, db: Session = Depends(get_db)
             AuthSecurityToken.token_type == "mobile_verification",
             AuthSecurityToken.is_used == False
         )
+        .with_for_update()
         .order_by(AuthSecurityToken.created_at.desc())
         .first()
     )
@@ -210,7 +316,13 @@ def verify_mobile_otp(req: VerifyMobileOtpRequest, db: Session = Depends(get_db)
             detail="Verification OTP code is invalid or has expired. Please request a new code."
         )
 
-    if token_rec.otp_code != clean_otp and token_rec.token_hash != hash_token(clean_otp):
+    if token_rec.attempts >= MAX_OTP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Maximum verification attempts exceeded. Please request a new code."
+        )
+
+    if not hmac.compare_digest(token_rec.token_hash, hash_otp_code(clean_otp)):
         token_rec.attempts += 1
         db.commit()
         raise HTTPException(
@@ -223,9 +335,9 @@ def verify_mobile_otp(req: VerifyMobileOtpRequest, db: Session = Depends(get_db)
     return {"message": "Mobile number verified successfully!"}
 
 
-@auth_router.post("/register", response_model=TokenResponse)
+@auth_router.post("/register")
 def register_user(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
-    """Register a new user account, send email/mobile verification OTP, and return JWT tokens."""
+    """Register an account and require email verification before issuing email-account tokens."""
     raw_email = req.email.lower().strip() if req.email else ""
     raw_phone = req.phone.strip() if req.phone else ""
 
@@ -263,7 +375,7 @@ def register_user(req: RegisterRequest, request: Request, db: Session = Depends(
         password_hash=get_password_hash(req.password),
         phone=raw_phone if raw_phone else None,
         is_active=True,
-        email_verified=True if raw_phone and not raw_email else False
+        email_verified=not bool(raw_email)
     )
     db.add(new_user)
     db.commit()
@@ -282,21 +394,21 @@ def register_user(req: RegisterRequest, request: Request, db: Session = Depends(
     db.commit()
 
     if raw_email:
-        # Generate and send Email Verification OTP
         otp_code = generate_otp_code()
-        otp_hash = hash_token(otp_code)
-        auth_token = AuthSecurityToken(
-            user_id=new_user.id,
-            email=clean_email,
-            token_hash=otp_hash,
-            token_type="email_verification",
-            otp_code=otp_code,
-            expires_at=datetime.utcnow() + timedelta(minutes=15),
-            is_used=False
+        token = _store_email_otp(db, new_user, "email_verification", otp_code)
+        _send_otp_or_remove(
+            db,
+            token,
+            email_service.send_verification_email,
+            clean_email,
+            otp_code,
+            "Your account was created, but the verification email could not be sent. Please request a new code.",
         )
-        db.add(auth_token)
-        db.commit()
-        email_service.send_verification_email(clean_email, otp_code)
+        return {
+            "message": "Verification code sent. Verify your email before signing in.",
+            "email": clean_email,
+            "verification_required": True,
+        }
 
     access_delta = timedelta(days=REMEMBER_ME_ACCESS_TOKEN_EXPIRE_DAYS)
     refresh_delta = timedelta(days=14)
@@ -355,6 +467,11 @@ def refresh_token(req: RefreshTokenRequest, db: Session = Depends(get_db)):
 
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user or inactive account.")
+    if not user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before signing in.",
+        )
 
     # Revoke previous refresh token session (token rotation)
     session.is_revoked = True
@@ -394,6 +511,7 @@ def verify_email(req: VerifyEmailRequest, db: Session = Depends(get_db)):
             AuthSecurityToken.token_type == "email_verification",
             AuthSecurityToken.is_used == False
         )
+        .with_for_update()
         .order_by(AuthSecurityToken.created_at.desc())
         .first()
     )
@@ -404,14 +522,13 @@ def verify_email(req: VerifyEmailRequest, db: Session = Depends(get_db)):
             detail="Verification OTP code is invalid or has expired. Please request a new code."
         )
 
-    if token_rec.attempts >= 5:
+    if token_rec.attempts >= MAX_OTP_ATTEMPTS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Maximum verification attempts exceeded. Please request a new code."
         )
 
-    # Check OTP match
-    if token_rec.otp_code != clean_otp and token_rec.token_hash != hash_token(clean_otp):
+    if not hmac.compare_digest(token_rec.token_hash, hash_otp_code(clean_otp)):
         token_rec.attempts += 1
         db.commit()
         raise HTTPException(
@@ -419,13 +536,19 @@ def verify_email(req: VerifyEmailRequest, db: Session = Depends(get_db)):
             detail="Invalid OTP code. Please check and try again."
         )
 
-    # Mark token used
-    token_rec.is_used = True
+    user = (
+        db.query(User)
+        .filter(User.email == clean_email)
+        .first()
+    )
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification OTP code is invalid or has expired. Please request a new code.",
+        )
 
-    # Mark user email_verified = True
-    user = db.query(User).filter(User.email == clean_email).first()
-    if user:
-        user.email_verified = True
+    token_rec.is_used = True
+    user.email_verified = True
 
     db.commit()
 
@@ -436,24 +559,25 @@ def verify_email(req: VerifyEmailRequest, db: Session = Depends(get_db)):
 def resend_verification(req: ResendVerificationRequest, db: Session = Depends(get_db)):
     """Resend email verification OTP."""
     clean_email = req.email.lower().strip()
-    user = db.query(User).filter(User.email == clean_email).first()
+    user = (
+        db.query(User)
+        .filter(User.email == clean_email)
+        .with_for_update()
+        .first()
+    )
 
     if user and not user.email_verified:
+        _check_otp_resend_cooldown(db, clean_email, "email_verification")
         otp_code = generate_otp_code()
-        otp_hash = hash_token(otp_code)
-        auth_token = AuthSecurityToken(
-            user_id=user.id,
-            email=clean_email,
-            token_hash=otp_hash,
-            token_type="email_verification",
-            otp_code=otp_code,
-            expires_at=datetime.utcnow() + timedelta(minutes=15),
-            is_used=False
+        token = _store_email_otp(db, user, "email_verification", otp_code)
+        _send_otp_or_remove(
+            db,
+            token,
+            email_service.send_verification_email,
+            clean_email,
+            otp_code,
+            "The verification email could not be sent. Please try again.",
         )
-        db.add(auth_token)
-        db.commit()
-
-        email_service.send_verification_email(clean_email, otp_code)
 
     return {"message": "If an unverified account with that email exists, a verification code has been sent."}
 
@@ -466,28 +590,33 @@ def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
 
     user = None
     if "@" in clean_identifier:
-        user = db.query(User).filter(User.email == clean_identifier).first()
+        user = (
+            db.query(User)
+            .filter(User.email == clean_identifier)
+            .with_for_update()
+            .first()
+        )
     else:
-        user = db.query(User).filter(or_(User.email == clean_identifier, User.phone == clean_identifier)).first()
+        user = (
+            db.query(User)
+            .filter(or_(User.email == clean_identifier, User.phone == clean_identifier))
+            .with_for_update()
+            .first()
+        )
 
     if user and user.is_active:
-        otp_code = generate_otp_code()
-        otp_hash = hash_token(otp_code)
-        auth_token = AuthSecurityToken(
-            user_id=user.id,
-            email=user.email,
-            token_hash=otp_hash,
-            token_type="password_reset",
-            otp_code=otp_code,
-            expires_at=datetime.utcnow() + timedelta(minutes=15),
-            is_used=False
-        )
-        db.add(auth_token)
-        db.commit()
-
         if user.email and not user.email.endswith("@mobile.resultai"):
-            email_service.send_password_reset_email(user.email, otp_code)
-        # Removed OTP print to avoid exposing sensitive information
+            _check_otp_resend_cooldown(db, user.email, "password_reset")
+            otp_code = generate_otp_code()
+            token = _store_email_otp(db, user, "password_reset", otp_code)
+            _send_otp_or_remove(
+                db,
+                token,
+                email_service.send_password_reset_email,
+                user.email,
+                otp_code,
+                "The password reset email could not be sent. Please try again.",
+            )
 
     return {"message": "If an account with that email/mobile exists, password reset OTP code has been dispatched."}
 
@@ -508,6 +637,7 @@ def verify_reset_otp(req: VerifyResetOtpRequest, db: Session = Depends(get_db)):
             AuthSecurityToken.token_type == "password_reset",
             AuthSecurityToken.is_used == False
         )
+        .with_for_update()
         .order_by(AuthSecurityToken.created_at.desc())
         .first()
     )
@@ -518,13 +648,13 @@ def verify_reset_otp(req: VerifyResetOtpRequest, db: Session = Depends(get_db)):
             detail="Password reset OTP is invalid or has expired. Please request a new code."
         )
 
-    if token_rec.attempts >= 5:
+    if token_rec.attempts >= MAX_OTP_ATTEMPTS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Maximum attempts exceeded. Please request a new OTP code."
         )
 
-    if token_rec.otp_code != clean_otp and token_rec.token_hash != hash_token(clean_otp):
+    if not hmac.compare_digest(token_rec.token_hash, hash_otp_code(clean_otp)):
         token_rec.attempts += 1
         db.commit()
         raise HTTPException(
@@ -541,7 +671,7 @@ def verify_reset_otp(req: VerifyResetOtpRequest, db: Session = Depends(get_db)):
         email=target_email,
         token_hash=reset_token_hash,
         token_type="password_reset_token",
-        expires_at=datetime.utcnow() + timedelta(minutes=15),
+        expires_at=datetime.utcnow() + OTP_EXPIRY,
         is_used=False
     )
     token_rec.is_used = True

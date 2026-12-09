@@ -171,6 +171,8 @@ The root `Dockerfile` is the Railway deployment entry point and starts one Uvico
 
 - `DATABASE_URL`: Railway PostgreSQL connection URL. Locally, omitting this variable continues to use `data/result_ai.db`; SQLite on Railway is only suitable when its database file is on a persistent volume.
 - `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: set independent, long random secrets; do not use the development defaults shown by the application.
+- `RESEND_API_KEY`: Resend API key used by the backend to send registration-verification and password-reset emails. Keep it only in backend/Railway variables; never expose it to Vite or the browser.
+- `MAIL_FROM`: sender identity for Resend; `onboarding@resend.dev` is the default testing sender. Resend may restrict test-sender recipients to the account owner; configure a verified sending domain before sending to other recipients.
 - `PORT`: supplied by Railway and consumed by the Docker command.
 - `VITE_FEEDBACK_API_URL`: optional; only needed to forward feedback to the configured Apps Script endpoint.
 - `MAX_CONCURRENT_SCRAPE_JOBS`: maximum simultaneous Chromium jobs per process (default `2`).

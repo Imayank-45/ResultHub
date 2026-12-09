@@ -211,6 +211,11 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is deactivated.",
         )
+    if not user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before signing in.",
+        )
     return user
 
 
@@ -225,11 +230,10 @@ def get_optional_current_user(token: Optional[str] = Depends(oauth2_scheme), db:
                 user_id = payload.get("sub")
                 if user_id is not None:
                     user = db.query(User).filter(User.id == int(user_id)).first()
-                    if user and user.is_active:
+                    if user and user.is_active and user.email_verified:
                         return user
         except Exception:
             pass
     # No user found or token missing
     return None
-
 

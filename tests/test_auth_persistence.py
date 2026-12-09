@@ -15,7 +15,11 @@ def auth_client(tmp_path, monkeypatch):
     database_url = f"sqlite:///{database_path}"
     engine = create_engine(database_url, connect_args={"check_same_thread": False})
     Base.metadata.create_all(bind=engine)
-    state = {"engine": engine, "session_factory": sessionmaker(bind=engine)}
+    state = {
+        "engine": engine,
+        "session_factory": sessionmaker(bind=engine),
+        "sent_codes": {},
+    }
 
     def override_get_db():
         db = state["session_factory"]()
@@ -27,7 +31,11 @@ def auth_client(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(auth_router)
     app.dependency_overrides[get_db] = override_get_db
-    monkeypatch.setattr(email_service, "send_verification_email", lambda email, otp: None)
+    monkeypatch.setattr(
+        email_service,
+        "send_verification_email",
+        lambda email, otp: state["sent_codes"].__setitem__(email, otp) is None,
+    )
     login_rate_limiter._failed_attempts.clear()
 
     with TestClient(app) as client:
@@ -39,7 +47,7 @@ def auth_client(tmp_path, monkeypatch):
 
 
 def test_signup_login_logout_duplicate_password_and_user_isolation(auth_client):
-    client, _, _ = auth_client
+    client, state, _ = auth_client
     password = "SamePassword123!"
 
     first_signup = client.post(
@@ -51,7 +59,27 @@ def test_signup_login_logout_duplicate_password_and_user_isolation(auth_client):
         json={"name": "Second User", "email": "second@example.com", "password": password},
     )
     assert first_signup.status_code == 200
+    assert first_signup.json()["verification_required"] is True
     assert second_signup.status_code == 200
+
+    assert client.post(
+        "/api/auth/login",
+        json={"email": "first@example.com", "password": password},
+    ).status_code == 403
+    assert client.post(
+        "/api/auth/verify-email",
+        json={
+            "email": "first@example.com",
+            "otp": state["sent_codes"]["first@example.com"],
+        },
+    ).status_code == 200
+    assert client.post(
+        "/api/auth/verify-email",
+        json={
+            "email": "second@example.com",
+            "otp": state["sent_codes"]["second@example.com"],
+        },
+    ).status_code == 200
 
     first_login = client.post(
         "/api/auth/login",
@@ -94,11 +122,21 @@ def test_account_persists_after_database_engine_restart(auth_client):
         json={"name": "Persistent User", "email": "persist@example.com", "password": password},
     )
     assert signup.status_code == 200
+    assert signup.json()["verification_required"] is True
 
     state["engine"].dispose()
     restarted_engine = create_engine(database_url, connect_args={"check_same_thread": False})
     state["engine"] = restarted_engine
     state["session_factory"] = sessionmaker(bind=restarted_engine)
+
+    verification = client.post(
+        "/api/auth/verify-email",
+        json={
+            "email": "persist@example.com",
+            "otp": state["sent_codes"]["persist@example.com"],
+        },
+    )
+    assert verification.status_code == 200
 
     login = client.post(
         "/api/auth/login",
