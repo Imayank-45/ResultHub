@@ -52,6 +52,8 @@ class EmailService:
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {api_key}",
+                "User-Agent": "ResultHub/1.0",
+                "Accept": "application/json",
                 "Content-Type": "application/json",
             },
             method="POST",

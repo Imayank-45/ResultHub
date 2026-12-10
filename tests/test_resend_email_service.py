@@ -34,6 +34,10 @@ def test_resend_email_uses_server_credentials_and_configured_sender(monkeypatch)
     body = json.loads(request.data)
     assert request.full_url == "https://api.resend.com/emails"
     assert request.get_header("Authorization") == f"Bearer {api_key}"
+    headers = {name.lower(): value for name, value in request.header_items()}
+    assert headers["user-agent"] == "ResultHub/1.0"
+    assert headers["accept"] == "application/json"
+    assert headers["content-type"] == "application/json"
     assert body["from"] == "onboarding@resend.dev"
     assert body["to"] == ["recipient@example.com"]
     assert "123456" in body["text"]
