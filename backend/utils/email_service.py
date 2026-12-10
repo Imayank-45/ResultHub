@@ -1,10 +1,12 @@
 import json
 import logging
 import os
+import re
 import smtplib
 from http.client import HTTPException as HTTPClientException
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -13,6 +15,9 @@ from backend.utils.env_loader import load_dotenv
 load_dotenv()
 
 logger = logging.getLogger("result_ai.email_service")
+EMAIL_ADDRESS_PATTERN = re.compile(
+    r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE
+)
 
 
 class EmailService:
@@ -57,28 +62,78 @@ class EmailService:
                     return True
                 logger.error("Resend email request failed with HTTP %s.", response.status)
         except HTTPError as exc:
-            logger.error(
-                "Resend email request failed with HTTP %s: %s",
-                exc.code,
-                self._resend_error_message(exc, api_key),
-            )
+            self._log_resend_error(exc, api_key, to_email, mail_from)
         except (URLError, TimeoutError, OSError, HTTPClientException) as exc:
             logger.error("Resend email request failed (%s).", type(exc).__name__)
         return False
 
     @staticmethod
-    def _resend_error_message(error: HTTPError, api_key: str) -> str:
+    def _mask_email(email: str) -> str:
+        local, separator, domain = email.partition("@")
+        if not separator:
+            return "[REDACTED]"
+        return f"{local[:1]}***@{domain}"
+
+    @staticmethod
+    def _redact_resend_data(value: Any, api_key: str) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: EmailService._redact_resend_data(item, api_key)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [EmailService._redact_resend_data(item, api_key) for item in value]
+        if isinstance(value, str):
+            redacted = value.replace(api_key, "[REDACTED]")
+            return EMAIL_ADDRESS_PATTERN.sub("[REDACTED_EMAIL]", redacted)
+        return value
+
+    def _log_resend_error(
+        self, error: HTTPError, api_key: str, to_email: str, mail_from: str
+    ) -> None:
         try:
-            response_body = error.read()
-            error_payload = json.loads(response_body.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return "No provider error message was available."
+            response_body = error.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            logger.error(
+                "Resend email request failed: status=%s recipient=%s sender=%s "
+                "error_name=%s error_message=%s response_read_error=%s",
+                error.code,
+                self._mask_email(to_email),
+                mail_from.replace(api_key, "[REDACTED]"),
+                None,
+                None,
+                type(exc).__name__,
+            )
+            return
 
-        message = error_payload.get("message") if isinstance(error_payload, dict) else None
-        if not isinstance(message, str) or not message.strip():
-            return "No provider error message was available."
+        try:
+            response_payload = json.loads(response_body)
+        except json.JSONDecodeError:
+            response_payload = response_body
 
-        return message.strip().replace(api_key, "[REDACTED]")[:500]
+        safe_payload = self._redact_resend_data(response_payload, api_key)
+        error_name = (
+            response_payload.get("name")
+            if isinstance(response_payload, dict)
+            else None
+        )
+        error_message = (
+            response_payload.get("message")
+            if isinstance(response_payload, dict)
+            else None
+        )
+        safe_name = self._redact_resend_data(error_name, api_key)
+        safe_message = self._redact_resend_data(error_message, api_key)
+        logger.error(
+            "Resend email request failed: status=%s recipient=%s sender=%s "
+            "error_name=%s error_message=%s response=%s",
+            error.code,
+            self._mask_email(to_email),
+            mail_from.replace(api_key, "[REDACTED]"),
+            safe_name,
+            safe_message,
+            json.dumps(safe_payload, ensure_ascii=True),
+        )
 
     def _send_with_smtp(
         self, to_email: str, subject: str, body_html: str, body_text: str

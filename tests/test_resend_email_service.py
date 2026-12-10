@@ -42,9 +42,19 @@ def test_resend_email_uses_server_credentials_and_configured_sender(monkeypatch)
 
 def test_resend_provider_error_returns_failure_without_logging_secret(monkeypatch, caplog):
     api_key = "re_test_key_never_log"
+    recipient = "recipient@example.com"
     monkeypatch.setenv("RESEND_API_KEY", api_key)
+    monkeypatch.setenv("MAIL_FROM", "onboarding@resend.dev")
     error_body = json.dumps(
-        {"message": f"Invalid API key {api_key}. Check the configured credentials."}
+        {
+            "statusCode": 403,
+            "name": "validation_error",
+            "message": (
+                f"Invalid API key {api_key} for {recipient}. "
+                "Check the configured credentials."
+            ),
+            "details": {"reason": "access_denied"},
+        }
     ).encode()
     monkeypatch.setattr(
         email_module,
@@ -61,9 +71,14 @@ def test_resend_provider_error_returns_failure_without_logging_secret(monkeypatc
     )
     service = email_module.EmailService()
 
-    assert service.send_password_reset_email("recipient@example.com", "654321") is False
-    assert "HTTP 403" in caplog.text
-    assert "Invalid API key [REDACTED]. Check the configured credentials." in caplog.text
+    assert service.send_password_reset_email(recipient, "654321") is False
+    assert "status=403" in caplog.text
+    assert "error_name=validation_error" in caplog.text
+    assert "Invalid API key [REDACTED] for [REDACTED_EMAIL]." in caplog.text
+    assert '"details": {"reason": "access_denied"}' in caplog.text
+    assert "recipient=r***@example.com" in caplog.text
+    assert "sender=onboarding@resend.dev" in caplog.text
+    assert recipient not in caplog.text
     assert api_key not in caplog.text
     assert "654321" not in caplog.text
 
