@@ -8,7 +8,8 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request, getproxies, urlopen
 
 from backend.utils.env_loader import load_dotenv
 
@@ -17,6 +18,17 @@ load_dotenv()
 logger = logging.getLogger("result_ai.email_service")
 EMAIL_ADDRESS_PATTERN = re.compile(
     r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE
+)
+OTP_PATTERN = re.compile(r"\b\d{6}\b")
+SENSITIVE_RESPONSE_FIELDS = {"otp", "otp_code", "verification_code"}
+RESEND_API_URL = "https://api.resend.com/emails"
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
 )
 
 
@@ -48,7 +60,7 @@ class EmailService:
             "text": body_text,
         }
         request = Request(
-            "https://api.resend.com/emails",
+            RESEND_API_URL,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -58,49 +70,64 @@ class EmailService:
             },
             method="POST",
         )
+        proxy_env_vars = [
+            name for name in PROXY_ENV_VARS if os.environ.get(name, "").strip()
+        ]
+        proxy_schemes = sorted(getproxies())
+        destination_host = urlsplit(request.full_url).hostname
+        client_name = (
+            f"{getattr(urlopen, '__module__', type(urlopen).__module__)}."
+            f"{getattr(urlopen, '__qualname__', type(urlopen).__qualname__)}"
+        )
+        logger.info(
+            "Resend HTTP request diagnostics: http_client=%s destination_host=%s "
+            "user_agent=%s proxy_env_vars=%s proxy_schemes=%s",
+            client_name,
+            destination_host,
+            request.get_header("User-agent"),
+            ",".join(proxy_env_vars) or "none",
+            ",".join(proxy_schemes) or "none",
+        )
         try:
             with urlopen(request, timeout=10) as response:
                 if 200 <= response.status < 300:
                     return True
                 logger.error("Resend email request failed with HTTP %s.", response.status)
         except HTTPError as exc:
-            self._log_resend_error(exc, api_key, to_email, mail_from)
+            self._log_resend_error(exc, api_key, mail_from)
         except (URLError, TimeoutError, OSError, HTTPClientException) as exc:
             logger.error("Resend email request failed (%s).", type(exc).__name__)
         return False
 
     @staticmethod
-    def _mask_email(email: str) -> str:
-        local, separator, domain = email.partition("@")
-        if not separator:
-            return "[REDACTED]"
-        return f"{local[:1]}***@{domain}"
-
-    @staticmethod
     def _redact_resend_data(value: Any, api_key: str) -> Any:
         if isinstance(value, dict):
             return {
-                key: EmailService._redact_resend_data(item, api_key)
+                key: (
+                    "[REDACTED]"
+                    if str(key).lower() in SENSITIVE_RESPONSE_FIELDS
+                    else EmailService._redact_resend_data(item, api_key)
+                )
                 for key, item in value.items()
             }
         if isinstance(value, list):
             return [EmailService._redact_resend_data(item, api_key) for item in value]
         if isinstance(value, str):
             redacted = value.replace(api_key, "[REDACTED]")
-            return EMAIL_ADDRESS_PATTERN.sub("[REDACTED_EMAIL]", redacted)
+            redacted = EMAIL_ADDRESS_PATTERN.sub("[REDACTED_EMAIL]", redacted)
+            return OTP_PATTERN.sub("[REDACTED_OTP]", redacted)
         return value
 
     def _log_resend_error(
-        self, error: HTTPError, api_key: str, to_email: str, mail_from: str
+        self, error: HTTPError, api_key: str, mail_from: str
     ) -> None:
         try:
             response_body = error.read().decode("utf-8", errors="replace")
         except OSError as exc:
             logger.error(
-                "Resend email request failed: status=%s recipient=%s sender=%s "
+                "Resend email request failed: status=%s sender=%s "
                 "error_name=%s error_message=%s response_read_error=%s",
                 error.code,
-                self._mask_email(to_email),
                 mail_from.replace(api_key, "[REDACTED]"),
                 None,
                 None,
@@ -127,10 +154,9 @@ class EmailService:
         safe_name = self._redact_resend_data(error_name, api_key)
         safe_message = self._redact_resend_data(error_message, api_key)
         logger.error(
-            "Resend email request failed: status=%s recipient=%s sender=%s "
+            "Resend email request failed: status=%s sender=%s "
             "error_name=%s error_message=%s response=%s",
             error.code,
-            self._mask_email(to_email),
             mail_from.replace(api_key, "[REDACTED]"),
             safe_name,
             safe_message,

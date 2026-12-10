@@ -1,5 +1,8 @@
 import io
 import json
+import logging
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 from urllib.error import HTTPError
 
 from backend.utils import email_service as email_module
@@ -13,6 +16,61 @@ class FakeResponse:
 
     def __exit__(self, *_args):
         return False
+
+
+def test_real_urllib_request_sends_resend_headers_on_wire(monkeypatch, caplog):
+    received = {}
+
+    class CaptureHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["path"] = self.path
+            received["headers"] = {
+                name.lower(): value for name, value in self.headers.items()
+            }
+            length = int(self.headers.get("Content-Length", "0"))
+            received["body"] = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), CaptureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(
+            email_module,
+            "RESEND_API_URL",
+            f"http://127.0.0.1:{server.server_port}/emails",
+        )
+        for proxy_name in email_module.PROXY_ENV_VARS:
+            monkeypatch.delenv(proxy_name, raising=False)
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_wire_key")
+        monkeypatch.setenv("MAIL_FROM", "onboarding@resend.dev")
+        caplog.set_level(logging.INFO, logger=email_module.logger.name)
+
+        assert email_module.EmailService().send_verification_email(
+            "recipient@example.com", "123456"
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert received["path"] == "/emails"
+    assert received["headers"]["user-agent"] == "ResultHub/1.0"
+    assert received["headers"]["accept"] == "application/json"
+    assert received["headers"]["content-type"] == "application/json"
+    assert received["headers"]["authorization"] == "Bearer re_test_wire_key"
+    assert json.loads(received["body"])["text"].find("123456") >= 0
+    assert "http_client=urllib.request.urlopen" in caplog.text
+    assert "destination_host=127.0.0.1" in caplog.text
+    assert "user_agent=ResultHub/1.0" in caplog.text
+    assert "re_test_wire_key" not in caplog.text
+    assert "123456" not in caplog.text
+    assert "recipient@example.com" not in caplog.text
 
 
 def test_resend_email_uses_server_credentials_and_configured_sender(monkeypatch):
@@ -58,6 +116,7 @@ def test_resend_provider_error_returns_failure_without_logging_secret(monkeypatc
                 "Check the configured credentials."
             ),
             "details": {"reason": "access_denied"},
+            "otp": "654321",
         }
     ).encode()
     monkeypatch.setattr(
@@ -80,9 +139,9 @@ def test_resend_provider_error_returns_failure_without_logging_secret(monkeypatc
     assert "error_name=validation_error" in caplog.text
     assert "Invalid API key [REDACTED] for [REDACTED_EMAIL]." in caplog.text
     assert '"details": {"reason": "access_denied"}' in caplog.text
-    assert "recipient=r***@example.com" in caplog.text
     assert "sender=onboarding@resend.dev" in caplog.text
     assert recipient not in caplog.text
+    assert "recipient=" not in caplog.text
     assert api_key not in caplog.text
     assert "654321" not in caplog.text
 
