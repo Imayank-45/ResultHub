@@ -1,3 +1,4 @@
+import io
 import json
 from urllib.error import HTTPError
 
@@ -42,15 +43,42 @@ def test_resend_email_uses_server_credentials_and_configured_sender(monkeypatch)
 def test_resend_provider_error_returns_failure_without_logging_secret(monkeypatch, caplog):
     api_key = "re_test_key_never_log"
     monkeypatch.setenv("RESEND_API_KEY", api_key)
+    error_body = json.dumps(
+        {"message": f"Invalid API key {api_key}. Check the configured credentials."}
+    ).encode()
     monkeypatch.setattr(
         email_module,
         "urlopen",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            HTTPError("https://api.resend.com/emails", 401, "Unauthorized", {}, None)
+            HTTPError(
+                "https://api.resend.com/emails",
+                403,
+                "Forbidden",
+                {},
+                io.BytesIO(error_body),
+            )
         ),
     )
     service = email_module.EmailService()
 
     assert service.send_password_reset_email("recipient@example.com", "654321") is False
+    assert "HTTP 403" in caplog.text
+    assert "Invalid API key [REDACTED]. Check the configured credentials." in caplog.text
     assert api_key not in caplog.text
     assert "654321" not in caplog.text
+
+
+def test_resend_uses_testing_sender_when_mail_from_is_blank(monkeypatch):
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_not_for_real_use")
+    monkeypatch.setenv("MAIL_FROM", "  ")
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = json.loads(request.data)
+        return FakeResponse()
+
+    monkeypatch.setattr(email_module, "urlopen", fake_urlopen)
+    service = email_module.EmailService()
+
+    assert service.send_verification_email("recipient@example.com", "123456") is True
+    assert captured["body"]["from"] == "onboarding@resend.dev"

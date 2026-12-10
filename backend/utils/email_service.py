@@ -34,8 +34,9 @@ class EmailService:
         if not api_key:
             return False
 
+        mail_from = os.getenv("MAIL_FROM", "").strip() or "onboarding@resend.dev"
         payload = {
-            "from": os.getenv("MAIL_FROM", "onboarding@resend.dev").strip(),
+            "from": mail_from,
             "to": [to_email],
             "subject": subject,
             "html": body_html,
@@ -56,10 +57,28 @@ class EmailService:
                     return True
                 logger.error("Resend email request failed with HTTP %s.", response.status)
         except HTTPError as exc:
-            logger.error("Resend email request failed with HTTP %s.", exc.code)
+            logger.error(
+                "Resend email request failed with HTTP %s: %s",
+                exc.code,
+                self._resend_error_message(exc, api_key),
+            )
         except (URLError, TimeoutError, OSError, HTTPClientException) as exc:
             logger.error("Resend email request failed (%s).", type(exc).__name__)
         return False
+
+    @staticmethod
+    def _resend_error_message(error: HTTPError, api_key: str) -> str:
+        try:
+            response_body = error.read()
+            error_payload = json.loads(response_body.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return "No provider error message was available."
+
+        message = error_payload.get("message") if isinstance(error_payload, dict) else None
+        if not isinstance(message, str) or not message.strip():
+            return "No provider error message was available."
+
+        return message.strip().replace(api_key, "[REDACTED]")[:500]
 
     def _send_with_smtp(
         self, to_email: str, subject: str, body_html: str, body_text: str

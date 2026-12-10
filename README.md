@@ -171,8 +171,10 @@ The root `Dockerfile` is the Railway deployment entry point and starts one Uvico
 
 - `DATABASE_URL`: Railway PostgreSQL connection URL. Locally, omitting this variable continues to use `data/result_ai.db`; SQLite on Railway is only suitable when its database file is on a persistent volume.
 - `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: set independent, long random secrets; do not use the development defaults shown by the application.
-- `RESEND_API_KEY`: Resend API key used by the backend to send registration-verification and password-reset emails. Keep it only in backend/Railway variables; never expose it to Vite or the browser.
-- `MAIL_FROM`: sender identity for Resend; `onboarding@resend.dev` is the default testing sender. Resend may restrict test-sender recipients to the account owner; configure a verified sending domain before sending to other recipients.
+- `RESEND_API_KEY`: Resend API key used by the backend to send registration-verification and password-reset emails. In Railway, add it under the backend application service's **Variables** and paste the key value (without quotes). Keep it only in backend/Railway variables; never expose it to Vite or the browser. Railway injects service variables into the backend process, where the email service reads this variable for each request.
+- `MAIL_FROM`: set to `onboarding@resend.dev` for Resend testing. The backend also uses this sender when the variable is missing or blank. Resend may restrict this test sender to the account owner's recipient address; for other recipients, verify a sending domain in Resend and set `MAIL_FROM` to a sender on that domain.
+
+After changing either variable, redeploy or restart the Railway backend service. A Resend HTTP error is logged with its provider message, with the API key redacted. For a `403`, check that `RESEND_API_KEY` is a valid, active key with email-sending access and that `MAIL_FROM` is an allowed sender. The key's validity must be confirmed in the Resend dashboard; do not share it in logs or support requests.
 - `PORT`: supplied by Railway and consumed by the Docker command.
 - `VITE_FEEDBACK_API_URL`: optional; only needed to forward feedback to the configured Apps Script endpoint.
 - `MAX_CONCURRENT_SCRAPE_JOBS`: maximum simultaneous Chromium jobs per process (default `2`).
