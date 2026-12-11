@@ -22,10 +22,24 @@ from openpyxl import load_workbook
 
 from backend.db.database import get_db
 from backend.db.models import User, MidSemSession, MidSemSubject, MidSemStudentMarks
-from backend.db.auth import get_current_user, get_optional_current_user
+from backend.db.auth import get_current_user
 from backend.mid_sem_excel_writer import generate_mid_sem_excel
 
 router = APIRouter()
+
+
+def get_owned_session(session_id: int, current_user: User, db: Session) -> MidSemSession:
+    """Return a session only to its owner; legacy ownerless rows remain inaccessible."""
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    session_rec = db.query(MidSemSession).filter(
+        MidSemSession.id == session_id,
+        MidSemSession.user_id == current_user.id
+    ).first()
+    if not session_rec:
+        raise HTTPException(status_code=404, detail="Mid-Sem session not found.")
+    return session_rec
+
 
 def normalize_semester(sem_str: str) -> str:
     """Normalize semester string inputs like '1' -> 'I', '4' -> 'IV'."""
@@ -642,6 +656,7 @@ def get_subjects(
     branch: str = Query("IT"),
     semester: str = Query("IV"),
     program: str = Query("B.Tech."),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -754,7 +769,7 @@ def get_subjects(
 @router.post("/subjects")
 def save_subject_config(
     item: SubjectConfigItem,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Add or update subject configuration."""
@@ -828,7 +843,7 @@ def save_subject_config(
 @router.post("/sessions")
 def create_or_get_session(
     req: CreateSessionRequest,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Create or load a Mid-Sem session for selected branch, semester, session, and roll range."""
@@ -842,6 +857,7 @@ def create_or_get_session(
         raise HTTPException(status_code=400, detail="Roll range exceeds maximum allowed 1000 students per batch.")
 
     session_rec = db.query(MidSemSession).filter(
+        MidSemSession.user_id == current_user.id,
         MidSemSession.academic_session == req.academic_session,
         MidSemSession.semester == req.semester,
         MidSemSession.branch == req.branch,
@@ -891,36 +907,31 @@ def resolve_students(
     branch: str = Query("CSE"),
     semester: str = Query("IV"),
     program: str = Query("B.Tech."),
-    fresh: bool = Query(False),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Generates list of enrollment numbers in the specified roll range and automatically
     resolves student names using existing ResultAI database records and saved Excel files.
-    When fresh=True is specified, existing marks for session_id are reset to start clean.
     """
     prefix_val = prefix.default if hasattr(prefix, 'default') else str(prefix or "0105CS2410")
     start_val = int(start.default if hasattr(start, 'default') else start)
     end_val = int(end.default if hasattr(end, 'default') else end)
     pad_val = int(pad.default if hasattr(pad, 'default') else pad)
-    fresh_val = fresh.default if hasattr(fresh, 'default') else bool(fresh)
-
-    if session_id and fresh_val:
-        try:
-            db.query(MidSemStudentMarks).filter(MidSemStudentMarks.session_id == session_id).delete(synchronize_session=False)
-            db.commit()
-        except Exception:
-            db.rollback()
+    if session_id is not None:
+        get_owned_session(session_id, current_user, db)
 
     students = []
     # Fetch active subjects for session
-    subjects = get_subjects(branch=branch, semester=semester, program=program, db=db)
+    subjects = get_subjects(
+        branch=branch, semester=semester, program=program, current_user=current_user, db=db
+    )
     subj_ids = [s["id"] for s in subjects]
     subj_map = {s["id"]: s for s in subjects}
 
     # Pre-fetch any already saved marks in DB for this session
     saved_marks_map = {}
-    if session_id and not fresh_val:
+    if session_id:
         existing_marks = db.query(MidSemStudentMarks).filter(MidSemStudentMarks.session_id == session_id).all()
         for m in existing_marks:
             if m.enrollment_no not in saved_marks_map:
@@ -999,20 +1010,23 @@ def resolve_students(
 @router.post("/marks")
 def save_student_marks(
     req: SaveStudentMarksRequest,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Save or update MST-I & MST-II marks for a student.
     Validates range (0 <= marks <= max_marks) and re-calculates total backend-side.
     """
-    session_rec = db.query(MidSemSession).filter(MidSemSession.id == req.session_id).first()
-    if not session_rec:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    session_rec = get_owned_session(req.session_id, current_user, db)
 
     saved_items = []
     for item in req.marks:
-        subj = db.query(MidSemSubject).filter(MidSemSubject.id == item.subject_id).first()
+        subj = db.query(MidSemSubject).filter(
+            MidSemSubject.id == item.subject_id,
+            MidSemSubject.branch == session_rec.branch,
+            MidSemSubject.semester == session_rec.semester,
+            MidSemSubject.program == session_rec.program
+        ).first()
         if not subj:
             raise HTTPException(status_code=404, detail=f"Subject with ID {item.subject_id} not found.")
 
@@ -1076,7 +1090,7 @@ def save_student_marks(
 @router.post("/batch-marks")
 def batch_save_marks(
     req: BatchSaveMarksRequest,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Batch save marks for multiple students."""
@@ -1089,7 +1103,7 @@ def batch_save_marks(
 @router.post("/mark-absent")
 def mark_students_absent(
     req: MarkAbsentRequest,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -1097,9 +1111,7 @@ def mark_students_absent(
     Returns previous mark state snapshot for frontend undo capability.
     Audit logs the operation.
     """
-    session_rec = db.query(MidSemSession).filter(MidSemSession.id == req.session_id).first()
-    if not session_rec:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    session_rec = get_owned_session(req.session_id, current_user, db)
 
     abs_type = req.absence_type.lower().strip()
     if abs_type not in ["both", "mst1", "mst2"]:
@@ -1194,16 +1206,14 @@ def mark_students_absent(
 @router.post("/reset-marks")
 def reset_student_marks(
     req: ResetMarksRequest,
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Resets marks and absence status for specified student enrollments (or all in session if empty),
     restoring them back to fresh/pending state.
     """
-    session_rec = db.query(MidSemSession).filter(MidSemSession.id == req.session_id).first()
-    if not session_rec:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    get_owned_session(req.session_id, current_user, db)
 
     query = db.query(MidSemStudentMarks).filter(MidSemStudentMarks.session_id == req.session_id)
     if req.enrollment_numbers and len(req.enrollment_numbers) > 0:
@@ -1228,18 +1238,17 @@ def generate_excel_sheet(
     session_id: int,
     marks_type: str = Query("all"),
     header_override: Optional[HeaderSettingsOverride] = Body(None),
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Generates and returns official formatted Mid-Sem Marks Excel spreadsheet."""
-    session_rec = db.query(MidSemSession).filter(MidSemSession.id == session_id).first()
-    if not session_rec:
-        raise HTTPException(status_code=404, detail="Mid-Sem session not found.")
+    session_rec = get_owned_session(session_id, current_user, db)
 
     subjects = get_subjects(
         branch=session_rec.branch,
         semester=session_rec.semester,
         program=session_rec.program,
+        current_user=current_user,
         db=db
     )
 
@@ -1251,6 +1260,7 @@ def generate_excel_sheet(
         branch=session_rec.branch,
         semester=session_rec.semester,
         program=session_rec.program,
+        current_user=current_user,
         db=db
     )
 
@@ -1300,18 +1310,17 @@ def generate_pdf_summary(
     session_id: int,
     marks_type: str = Query("all"),
     header_override: Optional[HeaderSettingsOverride] = Body(None),
-    current_user: User = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Generates a PDF summary sheet of Mid-Sem marks."""
-    session_rec = db.query(MidSemSession).filter(MidSemSession.id == session_id).first()
-    if not session_rec:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    session_rec = get_owned_session(session_id, current_user, db)
 
     subjects = get_subjects(
         branch=session_rec.branch,
         semester=session_rec.semester,
         program=session_rec.program,
+        current_user=current_user,
         db=db
     )
 
@@ -1323,6 +1332,7 @@ def generate_pdf_summary(
         branch=session_rec.branch,
         semester=session_rec.semester,
         program=session_rec.program,
+        current_user=current_user,
         db=db
     )
 

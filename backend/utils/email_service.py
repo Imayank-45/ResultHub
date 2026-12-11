@@ -3,9 +3,9 @@ import logging
 import os
 import re
 import smtplib
+import ssl
+from email.message import EmailMessage
 from http.client import HTTPException as HTTPClientException
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -34,15 +34,13 @@ PROXY_ENV_VARS = (
 
 class EmailService:
     def __init__(self):
-        self.smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
-        self.smtp_port = int(os.getenv("SMTP_PORT", "587"))
-        self.smtp_user = os.getenv("SMTP_USER", "").strip()
-        self.smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
-        self.smtp_from = os.getenv("SMTP_FROM", "ResultAI <noreply@resultai.com>")
-        self.smtp_tls = os.getenv("SMTP_TLS", "true").lower() in ("true", "1", "yes")
+        self.smtp_host = "smtp.gmail.com"
+        self.smtp_port = 587
+        self.smtp_user = os.getenv("GMAIL_USER", "").strip()
+        self.smtp_password = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 
     def _smtp_is_configured(self) -> bool:
-        return bool(self.smtp_host and self.smtp_user and self.smtp_password)
+        return bool(self.smtp_user and self.smtp_password)
 
     def _send_with_resend(
         self, to_email: str, subject: str, body_html: str, body_text: str
@@ -166,20 +164,27 @@ class EmailService:
     def _send_with_smtp(
         self, to_email: str, subject: str, body_html: str, body_text: str
     ) -> bool:
-        msg = MIMEMultipart("alternative")
+        msg = EmailMessage()
         msg["Subject"] = subject
-        msg["From"] = self.smtp_from
+        msg["From"] = self.smtp_user
         msg["To"] = to_email
-        msg.attach(MIMEText(body_text, "plain"))
-        msg.attach(MIMEText(body_html, "html"))
+        msg.set_content(body_text)
+        msg.add_alternative(body_html, subtype="html")
 
         server = None
         try:
             server = smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=10)
-            if self.smtp_tls:
-                server.starttls()
+            server.ehlo()
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
             server.login(self.smtp_user, self.smtp_password)
-            server.sendmail(self.smtp_from, [to_email], msg.as_string())
+            refused_recipients = server.send_message(msg)
+            if refused_recipients:
+                logger.error(
+                    "SMTP email request failed (recipient_refused, count=%s).",
+                    len(refused_recipients),
+                )
+                return False
             return True
         except (smtplib.SMTPException, OSError) as exc:
             logger.error("SMTP email request failed (%s).", type(exc).__name__)
@@ -200,10 +205,10 @@ class EmailService:
     def _send_raw_email(
         self, to_email: str, subject: str, body_html: str, body_text: str
     ) -> bool:
-        if os.getenv("RESEND_API_KEY", "").strip():
-            return self._send_with_resend(to_email, subject, body_html, body_text)
         if self._smtp_is_configured():
             return self._send_with_smtp(to_email, subject, body_html, body_text)
+        if os.getenv("RESEND_API_KEY", "").strip():
+            return self._send_with_resend(to_email, subject, body_html, body_text)
 
         logger.error("Email delivery is not configured.")
         return False

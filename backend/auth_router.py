@@ -49,8 +49,7 @@ from backend.db.auth import (
     hash_token,
     decode_token,
     get_current_user,
-    SECRET_KEY,
-    REFRESH_SECRET_KEY,
+    get_access_secret_key,
     REMEMBER_ME_ACCESS_TOKEN_EXPIRE_DAYS,
     ACCESS_TOKEN_EXPIRE_MINUTES
 )
@@ -87,7 +86,7 @@ def generate_otp_code() -> str:
 def hash_otp_code(otp_code: str) -> str:
     """Hash low-entropy OTPs with a server-side key to prevent offline guessing."""
     return hmac.new(
-        SECRET_KEY.encode("utf-8"),
+        get_access_secret_key().encode("utf-8"),
         otp_code.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()

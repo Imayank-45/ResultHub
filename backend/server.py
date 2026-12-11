@@ -40,7 +40,7 @@ from sqlalchemy import func, inspect, text
 from backend.db.database import Base, engine, SessionLocal
 from backend.db.migrations import migrate_legacy_columns
 from backend.db.models import User, ScrapeJob, ScrapeJobHistory
-from backend.db.auth import get_password_hash, get_current_user, decode_token, SECRET_KEY
+from backend.db.auth import get_password_hash, get_current_user, decode_token, get_access_secret_key
 from backend.auth_router import auth_router
 
 Base.metadata.create_all(bind=engine)
@@ -1495,7 +1495,7 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4401)
         return
     try:
-        payload = decode_token(protocols[1], SECRET_KEY)
+        payload = decode_token(protocols[1], get_access_secret_key())
         user_id = int(payload.get("sub"))
         if payload.get("type") != "access":
             raise ValueError("Invalid token type")

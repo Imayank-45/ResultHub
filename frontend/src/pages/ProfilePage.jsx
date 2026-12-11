@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useAuth, API_BASE } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { getHeadlessMode, setHeadlessMode } from '../utils/scraperSettings';
 import CustomSelect from '../components/CustomSelect';
 
 export default function ProfilePage({ onBackToDashboard }) {
-  const { user, updateProfile, changePassword, authFetch, logout, logoutAll, resendVerification } = useAuth();
+  const { user, updateProfile, changePassword, logout, logoutAll, resendVerification } = useAuth();
   const { success, error: toastError, info } = useToast();
   const fileInputRef = useRef(null);
 
@@ -103,10 +103,6 @@ export default function ProfilePage({ onBackToDashboard }) {
   const [passError, setPassError] = useState('');
   const [passLoading, setPassLoading] = useState(false);
 
-  // Login History State
-  const [loginHistory, setLoginHistory] = useState([]);
-  const [historyLoading, setHistoryLoading] = useState(true);
-
   // Settings & Preferences State (Persisted in localStorage)
   const [settings, setSettings] = useState(() => {
     const saved = localStorage.getItem('resultai_settings');
@@ -134,52 +130,6 @@ export default function ProfilePage({ onBackToDashboard }) {
       setProfileImage(user.profile_image || '');
     }
   }, [user]);
-
-  // Fetch Login History
-  useEffect(() => {
-    const fetchHistory = async () => {
-      try {
-        const res = await authFetch(`${API_BASE}/auth/me`);
-        if (res.ok) {
-          const data = await res.json();
-          setLoginHistory(data.recent_login_history || []);
-        }
-      } catch (err) {
-        console.error("Failed to fetch login history:", err);
-      } finally {
-        setHistoryLoading(false);
-      }
-    };
-
-    fetchHistory();
-  }, [authFetch]);
-
-  const handleDeleteHistoryItem = async (historyId) => {
-    try {
-      const res = await authFetch(`${API_BASE}/auth/login-history/${historyId}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        setLoginHistory(prev => prev.filter(h => h.id !== historyId));
-      }
-    } catch (err) {
-      console.error("Failed to delete login history item:", err);
-    }
-  };
-
-  const handleClearAllHistory = async () => {
-    if (!window.confirm("Are you sure you want to clear all login history audit records?")) return;
-    try {
-      const res = await authFetch(`${API_BASE}/auth/login-history`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        setLoginHistory([]);
-      }
-    } catch (err) {
-      console.error("Failed to clear login history:", err);
-    }
-  };
 
   // Preset Avatar Options
   const presetAvatars = [
@@ -753,113 +703,6 @@ export default function ProfilePage({ onBackToDashboard }) {
         </div>
       </section>
 
-      {/* FULL WIDTH: LOGIN HISTORY AUDIT LOG */}
-      <section className="glass-panel">
-        <div className="profile-history-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '20px' }}>📋</span>
-            <h3 style={{ fontSize: '17px', fontWeight: '800' }}>Recent Login History Audit</h3>
-          </div>
-          {loginHistory.length > 0 && (
-            <button
-              onClick={handleClearAllHistory}
-              className="btn btn-secondary"
-              style={{ padding: '6px 12px', fontSize: '12px', color: 'var(--danger)', borderColor: 'rgba(239, 68, 68, 0.4)' }}
-            >
-              🗑️ Clear All History
-            </button>
-          )}
-        </div>
-
-        {historyLoading ? (
-          <div className="table-wrapper">
-            <table>
-              <thead>
-                <tr>
-                  <th>Login Time</th>
-                  <th>Logout Time</th>
-                  <th>IP Address</th>
-                  <th>Browser</th>
-                  <th>Operating System</th>
-                  <th style={{ textAlign: 'center' }}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[1, 2, 3, 4].map((i) => (
-                  <tr key={i}>
-                    <td><div className="skeleton skeleton-text" style={{ width: '130px' }}></div></td>
-                    <td><div className="skeleton skeleton-text" style={{ width: '110px' }}></div></td>
-                    <td><div className="skeleton skeleton-text" style={{ width: '80px' }}></div></td>
-                    <td><div className="skeleton skeleton-text" style={{ width: '100px' }}></div></td>
-                    <td><div className="skeleton skeleton-text" style={{ width: '90px' }}></div></td>
-                    <td><div className="skeleton skeleton-text" style={{ width: '40px' }}></div></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : loginHistory.length === 0 ? (
-          <p style={{ color: 'var(--text-muted)', fontSize: '13px' }}>No recent login records found.</p>
-        ) : (
-          <div className="table-wrapper">
-            <table>
-              <thead>
-                <tr>
-                  <th>Login Time</th>
-                  <th>Logout Time</th>
-                  <th>IP Address</th>
-                  <th>Browser</th>
-                  <th>Operating System</th>
-                  <th style={{ textAlign: 'center' }}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loginHistory.map((h) => (
-                  <tr key={h.id}>
-                    <td style={{ fontWeight: '600', color: 'var(--title-color)' }}>
-                      {new Date(h.login_time).toLocaleString()}
-                    </td>
-                    <td>
-                      {h.logout_time ? (
-                        new Date(h.logout_time).toLocaleString()
-                      ) : (
-                        <span className="badge pass">Active Session</span>
-                      )}
-                    </td>
-                    <td className="subject-code">{h.ip_address || '127.0.0.1'}</td>
-                    <td>{h.browser || 'Unknown Browser'}</td>
-                    <td>{h.os || 'Unknown OS'}</td>
-                    <td style={{ textAlign: 'center' }}>
-                      <button
-                        onClick={() => handleDeleteHistoryItem(h.id)}
-                        className="cc-iconbtn"
-                        title="Delete this entry"
-                        style={{
-                          background: 'rgba(239, 68, 68, 0.1)',
-                          border: '1px solid rgba(239, 68, 68, 0.3)',
-                          color: '#EF4444',
-                          padding: '5px 8px',
-                          borderRadius: '6px',
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          transition: 'all 0.2s'
-                        }}
-                      >
-                        <svg width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                          <polyline points="3 6 5 6 21 6" />
-                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                        </svg>
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
     </motion.div>
   );
 }

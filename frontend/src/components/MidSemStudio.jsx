@@ -500,11 +500,22 @@ export default function MidSemStudio({ theme, initialTab = 'config' }) {
       const sessData = await sessRes.json();
       setSessionId(sessData.id);
 
-      // 2. Load subjects and resolve student list with fresh=true to start with clean empty fields
+      // 2. Reset this owned session explicitly before resolving a clean student list.
+      const resetRes = await authFetch(`${API_BASE}/mid-sem/reset-marks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessData.id, enrollment_numbers: [] })
+      });
+      if (!resetRes.ok) {
+        const errData = await resetRes.json();
+        throw new Error(errData.detail || "Failed to reset session marks");
+      }
+
+      // 3. Load subjects and resolve student list.
       const loadedSubjs = await loadSubjects();
       const padVal = parseInt(rollPadding, 10) || 2;
       const res = await authFetch(
-        `${API_BASE}/mid-sem/resolve-students?session_id=${sessData.id}&prefix=${rollPrefix}&start=${startNum}&end=${endNum}&pad=${padVal}&branch=${branch}&semester=${semester}&program=${program}&fresh=true`
+        `${API_BASE}/mid-sem/resolve-students?session_id=${sessData.id}&prefix=${rollPrefix}&start=${startNum}&end=${endNum}&pad=${padVal}&branch=${branch}&semester=${semester}&program=${program}`
       );
 
       if (res.ok) {

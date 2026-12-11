@@ -16,6 +16,7 @@ if BASE_DIR not in sys.path:
 from backend.auth_router import auth_router, email_service
 from backend.db.database import Base, get_db
 from backend.db.models import User, RefreshTokenSession, AuthSecurityToken
+from backend.utils import email_service as email_module
 from backend.db.auth import (
     create_access_token,
     create_refresh_token,
@@ -397,6 +398,79 @@ def test_resend_cooldown_invalidates_previous_code_and_otp_is_single_use():
         "email": email,
         "otp": replacement_code,
     }).status_code == 400
+
+
+def test_gmail_smtp_sends_registration_and_resend_verification_emails(monkeypatch):
+    email = "gmailotp@testsecurity.com"
+    sent_messages = []
+    monkeypatch.setenv("GMAIL_USER", "resultai-test@gmail.com")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "test-app-password")
+    monkeypatch.setenv("RESEND_API_KEY", "")
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("smtp.gmail.com", 587, 10)
+
+        def ehlo(self):
+            pass
+
+        def starttls(self, context):
+            assert context is not None
+
+        def login(self, username, password):
+            assert username == "resultai-test@gmail.com"
+            assert password == "test-app-password"
+
+        def send_message(self, message):
+            sent_messages.append(message)
+            return {}
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(email_module.smtplib, "SMTP", FakeSMTP)
+    smtp_service = email_module.EmailService()
+    monkeypatch.setattr(email_service, "send_verification_email", smtp_service.send_verification_email)
+
+    registration = client.post("/api/auth/register", json={
+        "name": "Gmail OTP User",
+        "email": email,
+        "password": "Password123!",
+    })
+    assert registration.status_code == 200
+    assert "otp" not in registration.json()
+    assert len(sent_messages) == 1
+
+    first_otp_match = email_module.OTP_PATTERN.search(
+        sent_messages[0].get_body(preferencelist=("plain",)).get_content()
+    )
+    assert first_otp_match
+    first_otp = first_otp_match.group()
+
+    db = SessionLocal()
+    token = db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == email,
+        AuthSecurityToken.token_type == "email_verification",
+    ).one()
+    assert token.otp_code is None
+    token.created_at = datetime.utcnow() - timedelta(seconds=61)
+    db.commit()
+    db.close()
+
+    resend = client.post("/api/auth/resend-verification", json={"email": email})
+    assert resend.status_code == 200
+    assert "otp" not in resend.json()
+    assert len(sent_messages) == 2
+    replacement_otp_match = email_module.OTP_PATTERN.search(
+        sent_messages[1].get_body(preferencelist=("plain",)).get_content()
+    )
+    assert replacement_otp_match
+    replacement_otp = replacement_otp_match.group()
+    assert replacement_otp != first_otp
+    assert client.post("/api/auth/verify-email", json={
+        "email": email,
+        "otp": replacement_otp,
+    }).status_code == 200
 
 
 def test_failed_registration_email_leaves_account_retryable(monkeypatch):

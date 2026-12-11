@@ -156,9 +156,10 @@ DATABASE_URL=sqlite:///./data/result_ai.db
 # PostgreSQL Example:
 # DATABASE_URL=postgresql://user:password@localhost:5432/result_ai_db
 
-# Security Keys (Change in production)
-JWT_SECRET_KEY=result_ai_secret_key_super_secure_2026_change_in_prod
-JWT_REFRESH_SECRET_KEY=result_ai_refresh_secret_key_2026
+# Required security keys. Generate two independent random values and keep them
+# only in your local environment / deployment secret store (never commit them).
+JWT_SECRET_KEY=<unique-random-secret>
+JWT_REFRESH_SECRET_KEY=<different-unique-random-secret>
 
 # Server Port Configuration
 PORT=8000
@@ -170,11 +171,12 @@ HOST=127.0.0.1
 The root `Dockerfile` is the Railway deployment entry point and starts one Uvicorn process. Attach a Railway PostgreSQL service and set the application service's `DATABASE_URL` to that database's connection URL (for example, `${{Postgres.DATABASE_URL}}`). The application now refuses to start on Railway when `DATABASE_URL` is missing rather than silently storing accounts in the disposable container filesystem. Configure these service variables:
 
 - `DATABASE_URL`: Railway PostgreSQL connection URL. Locally, omitting this variable continues to use `data/result_ai.db`; SQLite on Railway is only suitable when its database file is on a persistent volume.
-- `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: set independent, long random secrets; do not use the development defaults shown by the application.
-- `RESEND_API_KEY`: Resend API key used by the backend to send registration-verification and password-reset emails. In Railway, add it under the backend application service's **Variables** and paste the key value (without quotes). Keep it only in backend/Railway variables; never expose it to Vite or the browser. Railway injects service variables into the backend process, where the email service reads this variable for each request.
-- `MAIL_FROM`: set to `onboarding@resend.dev` for Resend testing. The backend also uses this sender when the variable is missing or blank. Resend may restrict this test sender to the account owner's recipient address; for other recipients, verify a sending domain in Resend and set `MAIL_FROM` to a sender on that domain.
+- `JWT_SECRET_KEY` and `JWT_REFRESH_SECRET_KEY`: required independent, long random secrets. Operations needing a missing key fail clearly; the application has no built-in development fallback.
+- `GMAIL_USER` and `GMAIL_APP_PASSWORD`: temporarily select Gmail SMTP for authentication emails when both are configured. Create a Google App Password; never use or commit the Gmail account password. The backend connects to `smtp.gmail.com:587` using STARTTLS. Keep both values only in backend/Railway variables, never in Vite or the browser.
+- **Railway SMTP restriction:** outbound SMTP availability depends on the Railway plan. Free, Trial, and Hobby plans block outbound SMTP, so Gmail SMTP must not be expected to work on those plans. The active plan for this project has not been verified; check Railway account billing/networking settings before attempting an SMTP deployment. Do not deploy the Gmail provider expecting it to work until the plan permits outbound SMTP.
+- `RESEND_API_KEY` and `MAIL_FROM`: retained as the fallback provider when Gmail credentials are not configured. In Railway, add the API key under the backend application service's **Variables** and paste the value (without quotes). Keep it only in backend/Railway variables; never expose it to Vite or the browser. For Resend testing, set `MAIL_FROM=onboarding@resend.dev`; Resend may restrict this test sender to the account owner's recipient address. For other recipients, verify a sending domain in Resend and set `MAIL_FROM` to a sender on that domain.
 
-After changing either variable, redeploy or restart the Railway backend service. A Resend HTTP error is logged with its provider message, with the API key redacted. For a `403`, check that `RESEND_API_KEY` is a valid, active key with email-sending access and that `MAIL_FROM` is an allowed sender. The key's validity must be confirmed in the Resend dashboard; do not share it in logs or support requests.
+With Gmail credentials configured, Gmail SMTP takes precedence over Resend. Remove both Gmail variables to restore Resend delivery without changing code; its API key and sender configuration remain available. After changing provider variables, restart the backend service. SMTP errors log only the exception type and never credentials or OTPs.
 - `PORT`: supplied by Railway and consumed by the Docker command.
 - `VITE_FEEDBACK_API_URL`: optional; only needed to forward feedback to the configured Apps Script endpoint.
 - `MAX_CONCURRENT_SCRAPE_JOBS`: maximum simultaneous Chromium jobs per process (default `2`).
@@ -224,7 +226,7 @@ flowchart TD
 - **View History:** Navigate to **Scraping History** tab to view audit logs, filter, or rerun past jobs.
 - **Result Compare Studio:** Upload 2 Excel/CSV/PDF files to compare classes, individual students, or semester cohorts with side-by-side mobile responsive cards.
 - **AI PDF Report Generator:** Upload an Excel dataset to generate a multi-page executive PDF report with real-time progress indicators.
-- **My Profile & Settings:** Manage profile details, change password, toggle headless mode, select UI themes, set default export formats, and view login history audit logs.
+- **My Profile & Settings:** Manage profile details, change password, toggle headless mode, select UI themes, and set default export formats.
 
 ---
 
@@ -285,6 +287,9 @@ python -m report_generator.generate_report --input data/sem4.xlsx --compare data
 - `WS /api/ws` — Real-time progress & terminal log WebSocket
 
 ### Mid Sem Studio API (`/api/mid-sem`)
+- Except for the static `/config` metadata, Mid-Sem API routes require authentication. Sessions, marks, and exports are restricted to the authenticated session owner; legacy sessions with no recorded owner are inaccessible.
+- Subject configuration is shared globally. This application has no role/administrator model, so any authenticated user can edit that shared configuration.
+- `/reset-marks` is an explicit POST operation; an empty enrollment list resets all marks in that owned session. Student resolution via GET never deletes marks.
 - `GET /api/mid-sem/config` — Metadata configuration choices (Branches: CS, IT, EC, ME, CE, EX, AIML, DS, CSBS)
 - `GET /api/mid-sem/subjects` — Active & MST-enabled subject list per branch/sem
 - `POST /api/mid-sem/subjects` — Add/update subject configuration
@@ -294,7 +299,8 @@ python -m report_generator.generate_report --input data/sem4.xlsx --compare data
 - `POST /api/mid-sem/batch-marks` — Save batch student marks
 - `POST /api/mid-sem/mark-absent` — Bulk mark students absent (MST-I, MST-II, Both)
 - `POST /api/mid-sem/reset-marks` — Reset student marks and absence status
-- `POST /api/mid-sem/export-excel` — Generate official formatted college Mid-Sem Marks Excel spreadsheet
+- `POST /api/mid-sem/sessions/{id}/generate-excel` — Generate official formatted college Mid-Sem Marks Excel spreadsheet
+- `POST /api/mid-sem/sessions/{id}/generate-pdf` — Generate Mid-Sem PDF summary
 
 ### Report Generator API (`/api/report`)
 - `POST /api/report/upload` — Upload Excel file & parse sample metadata

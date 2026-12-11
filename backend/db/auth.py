@@ -16,14 +16,20 @@ from backend.db.models import User, RefreshTokenSession
 # Secret Keys & Configuration
 SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 REFRESH_SECRET_KEY = os.getenv("JWT_REFRESH_SECRET_KEY")
-# Provide default insecure keys for development if not set, but raise warning
-if not SECRET_KEY:
-    SECRET_KEY = "dev_secret_key"
-    print("[WARNING] JWT_SECRET_KEY not set; using default development key. Set JWT_SECRET_KEY in environment for production.")
-if not REFRESH_SECRET_KEY:
-    REFRESH_SECRET_KEY = "dev_refresh_secret_key"
-    print("[WARNING] JWT_REFRESH_SECRET_KEY not set; using default development key. Set JWT_REFRESH_SECRET_KEY in environment for production.")
 ALGORITHM = "HS256"
+
+
+def get_access_secret_key() -> str:
+    if not SECRET_KEY:
+        raise RuntimeError("JWT_SECRET_KEY is required. Configure it in the server environment before using authentication.")
+    return SECRET_KEY
+
+
+def get_refresh_secret_key() -> str:
+    if not REFRESH_SECRET_KEY:
+        raise RuntimeError("JWT_REFRESH_SECRET_KEY is required. Configure it in the server environment before using refresh tokens.")
+    return REFRESH_SECRET_KEY
+
 
 # Token Expirations
 ACCESS_TOKEN_EXPIRE_MINUTES = 60  # Default 1 hour
@@ -74,7 +80,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     else:
         expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "type": "access"})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, get_access_secret_key(), algorithm=ALGORITHM)
     return encoded_jwt
 
 def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
@@ -84,7 +90,7 @@ def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None) 
     else:
         expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp": expire, "type": "refresh"})
-    encoded_jwt = jwt.encode(to_encode, REFRESH_SECRET_KEY, algorithm=ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, get_refresh_secret_key(), algorithm=ALGORITHM)
     return encoded_jwt
 
 def create_refresh_token_session(
@@ -115,7 +121,7 @@ def create_refresh_token_session(
 
 def verify_refresh_token_session(db: Session, refresh_token: str) -> RefreshTokenSession:
     """Verify refresh token payload and check server-side revocation status in database."""
-    payload = decode_token(refresh_token, REFRESH_SECRET_KEY)
+    payload = decode_token(refresh_token, get_refresh_secret_key())
     if payload.get("type") != "refresh":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -183,7 +189,7 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    payload = decode_token(token, SECRET_KEY)
+    payload = decode_token(token, get_access_secret_key())
     if payload.get("type") != "access":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -225,7 +231,7 @@ def get_optional_current_user(token: Optional[str] = Depends(oauth2_scheme), db:
     """
     if token:
         try:
-            payload = decode_token(token, SECRET_KEY)
+            payload = decode_token(token, get_access_secret_key())
             if payload.get("type") == "access":
                 user_id = payload.get("sub")
                 if user_id is not None:
@@ -236,4 +242,3 @@ def get_optional_current_user(token: Optional[str] = Depends(oauth2_scheme), db:
             pass
     # No user found or token missing
     return None
-

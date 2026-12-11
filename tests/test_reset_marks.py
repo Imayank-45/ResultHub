@@ -1,64 +1,100 @@
-import sys
-import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from backend.db.database import Base
+from backend.db.models import MidSemSession, MidSemSubject, MidSemStudentMarks, User
+from backend.mid_sem_router import (
+    MarkAbsentRequest,
+    ResetMarksRequest,
+    mark_students_absent,
+    reset_student_marks,
+    resolve_students,
+)
 
-from backend.db.database import SessionLocal
-from backend.db.models import MidSemSession, MidSemStudentMarks
-from backend.mid_sem_router import reset_student_marks, ResetMarksRequest, mark_students_absent, MarkAbsentRequest, resolve_students
 
 def test_reset_marks_endpoint():
-    db = SessionLocal()
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(bind=engine)()
     try:
-        print("Running Reset Marks API Unit Test...")
-        # 1. Resolve students to ensure subjects & session exist
-        res_data = resolve_students(
-            session_id=None,
+        user = User(
+            name="Reset Test User",
+            email="reset-test@example.test",
+            password_hash="not-used",
+            is_active=True,
+            email_verified=True,
+        )
+        db.add(user)
+        db.flush()
+        subject = MidSemSubject(
+            branch="CS",
+            semester="III",
+            program="B.Tech.",
+            subject_code="CS301",
+            subject_name="Test subject",
+            mst1_max=10,
+            mst2_max=10,
+            total_max=20,
+            is_active=True,
+            mst_enabled=True,
+        )
+        session = MidSemSession(
+            user_id=user.id,
+            academic_session="Jan - Jun 2026",
+            year="2nd Year",
+            semester="III",
+            branch="CS",
+            program="B.Tech.",
+            roll_prefix="0105CS2410",
+            roll_start=1,
+            roll_end=5,
+        )
+        db.add_all([subject, session])
+        db.commit()
+
+        resolve_students(
+            session_id=session.id,
             prefix="0105CS2410",
             start=1,
             end=5,
             branch="CS",
             semester="III",
             program="B.Tech.",
-            db=db
+            current_user=user,
+            db=db,
         )
-        sess = db.query(MidSemSession).filter(MidSemSession.branch == "CS", MidSemSession.semester == "III").order_by(MidSemSession.id.desc()).first()
-        assert sess is not None, "Failed to resolve session."
-
-        # 2. Mark student 0105CS241001 absent
-        mark_req = MarkAbsentRequest(
-            session_id=sess.id,
-            enrollment_numbers=["0105CS241001"],
-            absence_type="both"
+        mark_students_absent(
+            MarkAbsentRequest(
+                session_id=session.id,
+                enrollment_numbers=["0105CS241001"],
+                absence_type="both",
+            ),
+            current_user=user,
+            db=db,
         )
-        mark_students_absent(mark_req, current_user=None, db=db)
+        assert db.query(MidSemStudentMarks).filter(
+            MidSemStudentMarks.session_id == session.id,
+            MidSemStudentMarks.enrollment_no == "0105CS241001",
+        ).count() == 1
 
-        # Verify DB has absent records
-        absent_count = db.query(MidSemStudentMarks).filter(
-            MidSemStudentMarks.session_id == sess.id,
-            MidSemStudentMarks.enrollment_no == "0105CS241001"
-        ).count()
-        assert absent_count > 0, "Failed to set absent records."
-        print(f"[PASS] Set {absent_count} absent records in DB.")
-
-        # 3. Reset student marks
-        reset_req = ResetMarksRequest(
-            session_id=sess.id,
-            enrollment_numbers=["0105CS241001"]
+        result = reset_student_marks(
+            ResetMarksRequest(
+                session_id=session.id,
+                enrollment_numbers=["0105CS241001"],
+            ),
+            current_user=user,
+            db=db,
         )
-        res = reset_student_marks(reset_req, current_user=None, db=db)
-        print("[PASS] Reset Marks API response:", res)
-
-        # 4. Verify records deleted from DB
-        remaining_count = db.query(MidSemStudentMarks).filter(
-            MidSemStudentMarks.session_id == sess.id,
-            MidSemStudentMarks.enrollment_no == "0105CS241001"
-        ).count()
-        assert remaining_count == 0, f"Expected 0 records after reset, found {remaining_count}"
-        print("[PASS] Reset Marks DB state verified successfully!")
-
+        assert result["count"] == 1
+        assert db.query(MidSemStudentMarks).filter(
+            MidSemStudentMarks.session_id == session.id,
+            MidSemStudentMarks.enrollment_no == "0105CS241001",
+        ).count() == 0
     finally:
         db.close()
-
-if __name__ == "__main__":
-    test_reset_marks_endpoint()
+        engine.dispose()
