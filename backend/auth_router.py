@@ -54,7 +54,7 @@ from backend.db.auth import (
     ACCESS_TOKEN_EXPIRE_MINUTES
 )
 from backend.utils.rate_limiter import login_rate_limiter
-from backend.utils.email_service import email_service
+from backend.utils.email_service import EmailDeliveryError, email_service
 
 auth_router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -131,7 +131,9 @@ def _store_email_otp(
     return token
 
 
-def _check_otp_resend_cooldown(db: Session, email: str, token_type: str) -> None:
+def _otp_resend_cooldown_remaining(
+    db: Session, email: str, token_type: str
+) -> int:
     latest = (
         db.query(AuthSecurityToken)
         .filter(
@@ -142,12 +144,18 @@ def _check_otp_resend_cooldown(db: Session, email: str, token_type: str) -> None
         .first()
     )
     if not latest:
-        return
+        return 0
 
     elapsed = datetime.utcnow() - latest.created_at
     remaining = OTP_RESEND_COOLDOWN - elapsed
     if remaining.total_seconds() > 0:
-        seconds = int(remaining.total_seconds()) + 1
+        return int(remaining.total_seconds()) + 1
+    return 0
+
+
+def _check_otp_resend_cooldown(db: Session, email: str, token_type: str) -> None:
+    seconds = _otp_resend_cooldown_remaining(db, email, token_type)
+    if seconds:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Please wait {seconds} seconds before requesting another code.",
@@ -163,13 +171,18 @@ def _send_otp_or_remove(
     otp_code: str,
     failure_message: str,
 ) -> None:
-    if sender(email, otp_code):
-        return
+    try:
+        if sender(email, otp_code):
+            return
+        detail = failure_message
+    except EmailDeliveryError as exc:
+        detail = f"{failure_message} {exc}"
+
     db.delete(token)
     db.commit()
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail=failure_message,
+        detail=detail,
     )
 
 
@@ -346,12 +359,17 @@ def register_user(req: RegisterRequest, request: Request, db: Session = Depends(
             detail="Either email address or mobile number is required to register."
         )
 
-    # Check for existing email or phone
+    # Keep email registration responses uniform so the endpoint cannot confirm
+    # whether an address already has an account.
     if raw_email and db.query(User).filter(User.email == raw_email).first():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Account already exists. Try signing in instead."
-        )
+        return {
+            "message": (
+                "If an account can be created with this email, check your inbox "
+                "for a verification code. Existing users can return to sign in."
+            ),
+            "email": raw_email,
+            "verification_required": True,
+        }
     if raw_phone and db.query(User).filter(User.phone == raw_phone).first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -404,7 +422,10 @@ def register_user(req: RegisterRequest, request: Request, db: Session = Depends(
             "Your account was created, but the verification email could not be sent. Please request a new code.",
         )
         return {
-            "message": "Verification code sent. Verify your email before signing in.",
+            "message": (
+                "If an account can be created with this email, check your inbox "
+                "for a verification code. Existing users can return to sign in."
+            ),
             "email": clean_email,
             "verification_required": True,
         }
@@ -566,19 +587,27 @@ def resend_verification(req: ResendVerificationRequest, db: Session = Depends(ge
     )
 
     if user and not user.email_verified:
-        _check_otp_resend_cooldown(db, clean_email, "email_verification")
-        otp_code = generate_otp_code()
-        token = _store_email_otp(db, user, "email_verification", otp_code)
-        _send_otp_or_remove(
-            db,
-            token,
-            email_service.send_verification_email,
-            clean_email,
-            otp_code,
-            "The verification email could not be sent. Please try again.",
-        )
+        if not _otp_resend_cooldown_remaining(
+            db, clean_email, "email_verification"
+        ):
+            otp_code = generate_otp_code()
+            token = _store_email_otp(db, user, "email_verification", otp_code)
+            _send_otp_or_remove(
+                db,
+                token,
+                email_service.send_verification_email,
+                clean_email,
+                otp_code,
+                "The verification email could not be sent. Please try again.",
+            )
 
-    return {"message": "If an unverified account with that email exists, a verification code has been sent."}
+    return {
+        "message": (
+            "If an unverified account with that email exists, check your inbox for a "
+            "verification email. Final delivery "
+            "status is available in the Resend dashboard."
+        )
+    }
 
 
 @auth_router.post("/forgot-password")
@@ -605,19 +634,26 @@ def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
 
     if user and user.is_active:
         if user.email and not user.email.endswith("@mobile.resultai"):
-            _check_otp_resend_cooldown(db, user.email, "password_reset")
-            otp_code = generate_otp_code()
-            token = _store_email_otp(db, user, "password_reset", otp_code)
-            _send_otp_or_remove(
-                db,
-                token,
-                email_service.send_password_reset_email,
-                user.email,
-                otp_code,
-                "The password reset email could not be sent. Please try again.",
-            )
+            if not _otp_resend_cooldown_remaining(
+                db, user.email, "password_reset"
+            ):
+                otp_code = generate_otp_code()
+                token = _store_email_otp(db, user, "password_reset", otp_code)
+                _send_otp_or_remove(
+                    db,
+                    token,
+                    email_service.send_password_reset_email,
+                    user.email,
+                    otp_code,
+                    "The password reset email could not be sent. Please try again.",
+                )
 
-    return {"message": "If an account with that email/mobile exists, password reset OTP code has been dispatched."}
+    return {
+        "message": (
+            "If an account with that email/mobile exists, check your inbox for "
+            "password reset instructions. Final delivery status is available in Resend."
+        )
+    }
 
 
 @auth_router.post("/verify-reset-otp", response_model=VerifyResetOtpResponse)

@@ -174,7 +174,7 @@ export default function LoginPage() {
       return;
     }
     setResendCooldown(60);
-    info('If the account is still unverified, a new code has been sent.');
+    info(result.message || 'The verification email request was accepted for processing.');
   };
 
   // Submit Handler
@@ -259,7 +259,7 @@ export default function LoginPage() {
           setVerificationOtp('');
           setResendCooldown(60);
           setAuthMode('verify');
-          info('Enter the verification code sent to your email.');
+          info(result.message || 'The verification email request was accepted for processing.');
         } else {
           const userName = result.user?.name || name || 'User';
           success(`Welcome to ResultAI, ${userName}! 🎉`, { title: 'Account created successfully' });
@@ -280,7 +280,7 @@ export default function LoginPage() {
     const res = await forgotPassword(forgotEmail.trim());
     setForgotLoading(false);
     if (res.success) {
-      info('If an account exists, a 6-digit OTP code has been sent.');
+      info('If an account exists, the reset email request was accepted for processing.');
       setForgotStep(2);
     } else {
       toastError(res.error || 'Failed to request password reset');
@@ -390,7 +390,7 @@ export default function LoginPage() {
             <p className="login-subtitle">
               {authMode === 'signin' && 'Your intelligent platform for academic result automation'}
               {authMode === 'signup' && 'Join ResultAI to experience automated result analysis & reports'}
-              {authMode === 'verify' && `Enter the 6-digit code sent to ${verificationEmail}.`}
+              {authMode === 'verify' && `If this email can be verified, enter the 6-digit code sent to ${verificationEmail}. Existing users can return to sign in.`}
             </p>
           </motion.div>
         </div>
@@ -1033,7 +1033,7 @@ export default function LoginPage() {
                   </h3>
                   <p style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
                     {forgotStep === 1 && 'Enter your registered email address.'}
-                    {forgotStep === 2 && `Enter the 6-digit verification code sent to ${forgotEmail}.`}
+                    {forgotStep === 2 && `Enter the 6-digit code from the email sent to ${forgotEmail}, if the account exists.`}
                     {forgotStep === 3 && 'Choose a strong new password for your account.'}
                   </p>
                 </div>

@@ -21,7 +21,7 @@ export default function ProfilePage({ onBackToDashboard }) {
     if (user?.email) {
       const res = await resendVerification(user.email);
       if (res.success) {
-        info("A verification code has been sent to your email address.");
+        info(res.message || "The verification email request was accepted for processing.");
       } else {
         toastError(res.error || "Failed to send verification code.");
       }

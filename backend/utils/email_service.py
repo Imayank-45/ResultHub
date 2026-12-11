@@ -2,11 +2,8 @@ import json
 import logging
 import os
 import re
-import smtplib
-import ssl
-from email.message import EmailMessage
 from http.client import HTTPException as HTTPClientException
-from typing import Any
+from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, getproxies, urlopen
@@ -16,11 +13,6 @@ from backend.utils.env_loader import load_dotenv
 load_dotenv()
 
 logger = logging.getLogger("result_ai.email_service")
-EMAIL_ADDRESS_PATTERN = re.compile(
-    r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE
-)
-OTP_PATTERN = re.compile(r"\b\d{6}\b")
-SENSITIVE_RESPONSE_FIELDS = {"otp", "otp_code", "verification_code"}
 RESEND_API_URL = "https://api.resend.com/emails"
 PROXY_ENV_VARS = (
     "HTTP_PROXY",
@@ -32,16 +24,11 @@ PROXY_ENV_VARS = (
 )
 
 
+class EmailDeliveryError(Exception):
+    """Safe provider error suitable for an API response."""
+
+
 class EmailService:
-    def __init__(self):
-        self.smtp_host = "smtp.gmail.com"
-        self.smtp_port = 587
-        self.smtp_user = os.getenv("GMAIL_USER", "").strip()
-        self.smtp_password = os.getenv("GMAIL_APP_PASSWORD", "").strip()
-
-    def _smtp_is_configured(self) -> bool:
-        return bool(self.smtp_user and self.smtp_password)
-
     def _send_with_resend(
         self, to_email: str, subject: str, body_html: str, body_text: str
     ) -> bool:
@@ -89,124 +76,101 @@ class EmailService:
         try:
             with urlopen(request, timeout=10) as response:
                 if 200 <= response.status < 300:
+                    logger.info("Resend accepted an email request (status=%s).", response.status)
                     return True
                 logger.error("Resend email request failed with HTTP %s.", response.status)
         except HTTPError as exc:
-            self._log_resend_error(exc, api_key, mail_from)
+            error_name, response_body = self._log_resend_error(exc)
+            raise EmailDeliveryError(
+                self._resend_error_message(
+                    exc.code, error_name, response_body, mail_from
+                )
+            ) from None
         except (URLError, TimeoutError, OSError, HTTPClientException) as exc:
             logger.error("Resend email request failed (%s).", type(exc).__name__)
         return False
 
     @staticmethod
-    def _redact_resend_data(value: Any, api_key: str) -> Any:
-        if isinstance(value, dict):
-            return {
-                key: (
-                    "[REDACTED]"
-                    if str(key).lower() in SENSITIVE_RESPONSE_FIELDS
-                    else EmailService._redact_resend_data(item, api_key)
-                )
-                for key, item in value.items()
-            }
-        if isinstance(value, list):
-            return [EmailService._redact_resend_data(item, api_key) for item in value]
-        if isinstance(value, str):
-            redacted = value.replace(api_key, "[REDACTED]")
-            redacted = EMAIL_ADDRESS_PATTERN.sub("[REDACTED_EMAIL]", redacted)
-            return OTP_PATTERN.sub("[REDACTED_OTP]", redacted)
-        return value
-
-    def _log_resend_error(
-        self, error: HTTPError, api_key: str, mail_from: str
-    ) -> None:
+    def _log_resend_error(error: HTTPError) -> tuple[Optional[str], str]:
         try:
             response_body = error.read().decode("utf-8", errors="replace")
         except OSError as exc:
             logger.error(
-                "Resend email request failed: status=%s sender=%s "
-                "error_name=%s error_message=%s response_read_error=%s",
+                "Resend email request failed: status=%s response_read_error=%s",
                 error.code,
-                mail_from.replace(api_key, "[REDACTED]"),
-                None,
-                None,
                 type(exc).__name__,
             )
-            return
+            return None, ""
 
         try:
             response_payload = json.loads(response_body)
+            response_format = "json"
         except json.JSONDecodeError:
-            response_payload = response_body
+            response_payload = None
+            response_format = "text"
 
-        safe_payload = self._redact_resend_data(response_payload, api_key)
         error_name = (
             response_payload.get("name")
             if isinstance(response_payload, dict)
+            and isinstance(response_payload.get("name"), str)
             else None
         )
-        error_message = (
-            response_payload.get("message")
-            if isinstance(response_payload, dict)
-            else None
-        )
-        safe_name = self._redact_resend_data(error_name, api_key)
-        safe_message = self._redact_resend_data(error_message, api_key)
+        if error_name and not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", error_name):
+            error_name = "unknown"
         logger.error(
-            "Resend email request failed: status=%s sender=%s "
-            "error_name=%s error_message=%s response=%s",
+            "Resend email request failed: status=%s error_name=%s response_format=%s",
             error.code,
-            mail_from.replace(api_key, "[REDACTED]"),
-            safe_name,
-            safe_message,
-            json.dumps(safe_payload, ensure_ascii=True),
+            error_name,
+            response_format,
         )
+        return error_name, response_body
 
-    def _send_with_smtp(
-        self, to_email: str, subject: str, body_html: str, body_text: str
-    ) -> bool:
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = self.smtp_user
-        msg["To"] = to_email
-        msg.set_content(body_text)
-        msg.add_alternative(body_html, subtype="html")
-
-        server = None
-        try:
-            server = smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=10)
-            server.ehlo()
-            server.starttls(context=ssl.create_default_context())
-            server.ehlo()
-            server.login(self.smtp_user, self.smtp_password)
-            refused_recipients = server.send_message(msg)
-            if refused_recipients:
-                logger.error(
-                    "SMTP email request failed (recipient_refused, count=%s).",
-                    len(refused_recipients),
+    @staticmethod
+    def _resend_error_message(
+        status_code: int,
+        error_name: Optional[str],
+        response_body: str,
+        mail_from: str,
+    ) -> str:
+        normalized_name = (error_name or "").lower()
+        if "1010" in response_body:
+            return "The email request was blocked by a network security filter. Please try again later."
+        if status_code == 401:
+            return "Email service authentication failed. Verify the backend RESEND_API_KEY."
+        if status_code == 403 and normalized_name == "validation_error":
+            if mail_from != "onboarding@resend.dev":
+                return (
+                    "Resend rejected this sender or recipient. Verify that MAIL_FROM "
+                    "uses a verified domain and that the recipient is allowed."
                 )
-                return False
-            return True
-        except (smtplib.SMTPException, OSError) as exc:
-            logger.error("SMTP email request failed (%s).", type(exc).__name__)
-            return False
-        finally:
-            if server is not None:
-                try:
-                    server.quit()
-                except (smtplib.SMTPException, OSError):
-                    try:
-                        server.close()
-                    except OSError as exc:
-                        logger.warning(
-                            "SMTP connection cleanup failed (%s).",
-                            type(exc).__name__,
-                        )
+            return (
+                "Resend rejected this sender or recipient. The onboarding@resend.dev "
+                "testing sender can only send to the email registered with the Resend "
+                "account; sending to other recipients requires a verified custom domain."
+            )
+        if status_code == 403:
+            return "Resend denied this email request. Check the Resend account and sender configuration."
+        if status_code == 400 and normalized_name == "validation_error":
+            domain_hint = (
+                " Sending to other recipients requires a verified custom domain."
+                if mail_from == "onboarding@resend.dev"
+                else " Verify that MAIL_FROM uses a verified sending domain."
+            )
+            return (
+                "Resend rejected the email request. Check the recipient and MAIL_FROM."
+                + domain_hint
+            )
+        if status_code == 400:
+            return "Resend rejected the email request. Check the request and sender configuration."
+        if status_code == 429:
+            return "Resend rate limit reached. Please wait before requesting another email."
+        if status_code >= 500:
+            return "Resend is temporarily unavailable. Please try again later."
+        return f"Resend rejected the email request (HTTP {status_code})."
 
     def _send_raw_email(
         self, to_email: str, subject: str, body_html: str, body_text: str
     ) -> bool:
-        if self._smtp_is_configured():
-            return self._send_with_smtp(to_email, subject, body_html, body_text)
         if os.getenv("RESEND_API_KEY", "").strip():
             return self._send_with_resend(to_email, subject, body_html, body_text)
 

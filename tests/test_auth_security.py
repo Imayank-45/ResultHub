@@ -1,3 +1,5 @@
+import io
+import json
 import os
 import sys
 import time
@@ -370,7 +372,14 @@ def test_resend_cooldown_invalidates_previous_code_and_otp_is_single_use():
         "password": "Password123!",
     })
     original_code = app.state.sent_otps[(email, "email_verification")]
-    assert client.post("/api/auth/resend-verification", json={"email": email}).status_code == 429
+    unknown = client.post(
+        "/api/auth/resend-verification",
+        json={"email": "unknown-resend@testsecurity.com"},
+    )
+    cooldown = client.post("/api/auth/resend-verification", json={"email": email})
+    assert unknown.status_code == cooldown.status_code == 200
+    assert unknown.json() == cooldown.json()
+    assert app.state.sent_otps[(email, "email_verification")] == original_code
 
     db = SessionLocal()
     original_token = db.query(AuthSecurityToken).filter(
@@ -400,52 +409,70 @@ def test_resend_cooldown_invalidates_previous_code_and_otp_is_single_use():
     }).status_code == 400
 
 
-def test_gmail_smtp_sends_registration_and_resend_verification_emails(monkeypatch):
-    email = "gmailotp@testsecurity.com"
-    sent_messages = []
-    monkeypatch.setenv("GMAIL_USER", "resultai-test@gmail.com")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "test-app-password")
-    monkeypatch.setenv("RESEND_API_KEY", "")
+def test_forgot_password_cooldown_does_not_disclose_account_existence():
+    email = "reset-cooldown@testsecurity.com"
+    db = SessionLocal()
+    db.add(User(
+        name="Reset Cooldown User",
+        email=email,
+        password_hash=get_password_hash("Password123!"),
+        is_active=True,
+        email_verified=True,
+    ))
+    db.commit()
+    db.close()
 
-    class FakeSMTP:
-        def __init__(self, host, port, timeout):
-            assert (host, port, timeout) == ("smtp.gmail.com", 587, 10)
+    first_request = client.post("/api/auth/forgot-password", json={"email": email})
+    assert first_request.status_code == 200
+    original_code = app.state.sent_otps[(email, "password_reset")]
 
-        def ehlo(self):
-            pass
+    unknown = client.post(
+        "/api/auth/forgot-password",
+        json={"email": "unknown-reset@testsecurity.com"},
+    )
+    cooldown = client.post("/api/auth/forgot-password", json={"email": email})
+    assert unknown.status_code == cooldown.status_code == 200
+    assert unknown.json() == cooldown.json()
+    assert app.state.sent_otps[(email, "password_reset")] == original_code
 
-        def starttls(self, context):
-            assert context is not None
 
-        def login(self, username, password):
-            assert username == "resultai-test@gmail.com"
-            assert password == "test-app-password"
+def test_resend_api_acceptance_sends_registration_and_resend_emails(monkeypatch):
+    email = "resendotp@testsecurity.com"
+    accepted_messages = []
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_not_for_real_use")
+    monkeypatch.setenv("MAIL_FROM", "onboarding@resend.dev")
 
-        def send_message(self, message):
-            sent_messages.append(message)
-            return {}
+    class AcceptedResponse:
+        status = 201
 
-        def quit(self):
-            pass
+        def __enter__(self):
+            return self
 
-    monkeypatch.setattr(email_module.smtplib, "SMTP", FakeSMTP)
-    smtp_service = email_module.EmailService()
-    monkeypatch.setattr(email_service, "send_verification_email", smtp_service.send_verification_email)
+        def __exit__(self, *_args):
+            return False
+
+    def accept_request(request, timeout):
+        assert request.full_url == "https://api.resend.com/emails"
+        assert timeout == 10
+        accepted_messages.append(json.loads(request.data))
+        return AcceptedResponse()
+
+    monkeypatch.setattr(email_module, "urlopen", accept_request)
+    resend_service = email_module.EmailService()
+    monkeypatch.setattr(
+        email_service, "send_verification_email", resend_service.send_verification_email
+    )
 
     registration = client.post("/api/auth/register", json={
-        "name": "Gmail OTP User",
+        "name": "Resend OTP User",
         "email": email,
         "password": "Password123!",
     })
     assert registration.status_code == 200
     assert "otp" not in registration.json()
-    assert len(sent_messages) == 1
-
-    first_otp_match = email_module.OTP_PATTERN.search(
-        sent_messages[0].get_body(preferencelist=("plain",)).get_content()
-    )
-    assert first_otp_match
-    first_otp = first_otp_match.group()
+    assert len(accepted_messages) == 1
+    assert accepted_messages[0]["from"] == "onboarding@resend.dev"
+    assert accepted_messages[0]["to"] == [email]
 
     db = SessionLocal()
     token = db.query(AuthSecurityToken).filter(
@@ -460,17 +487,74 @@ def test_gmail_smtp_sends_registration_and_resend_verification_emails(monkeypatc
     resend = client.post("/api/auth/resend-verification", json={"email": email})
     assert resend.status_code == 200
     assert "otp" not in resend.json()
-    assert len(sent_messages) == 2
-    replacement_otp_match = email_module.OTP_PATTERN.search(
-        sent_messages[1].get_body(preferencelist=("plain",)).get_content()
+    assert len(accepted_messages) == 2
+    assert accepted_messages[1]["from"] == "onboarding@resend.dev"
+    assert accepted_messages[1]["to"] == [email]
+
+
+def test_resend_recipient_restriction_is_reported_for_registration_and_resend(
+    monkeypatch,
+):
+    email = "resend-restricted@testsecurity.com"
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_not_for_real_use")
+    monkeypatch.setenv("MAIL_FROM", "onboarding@resend.dev")
+
+    from urllib.error import HTTPError
+
+    class AcceptedResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def reject_request(request, timeout):
+        raise HTTPError(
+            request.full_url,
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(
+                b'{"name":"validation_error","message":"recipient is not allowed"}'
+            ),
+        )
+
+    resend_service = email_module.EmailService()
+    monkeypatch.setattr(email_module, "urlopen", reject_request)
+    monkeypatch.setattr(
+        email_service, "send_verification_email", resend_service.send_verification_email
     )
-    assert replacement_otp_match
-    replacement_otp = replacement_otp_match.group()
-    assert replacement_otp != first_otp
-    assert client.post("/api/auth/verify-email", json={
+
+    registration = client.post("/api/auth/register", json={
+        "name": "Restricted Resend User",
         "email": email,
-        "otp": replacement_otp,
-    }).status_code == 200
+        "password": "Password123!",
+    })
+    expected_detail = registration.json()["detail"]
+    assert registration.status_code == 503
+    assert "registered with the Resend account" in expected_detail
+    assert "verified custom domain" in expected_detail
+    assert "otp" not in registration.json()
+
+    monkeypatch.setattr(email_module, "urlopen", lambda *_args, **_kwargs: AcceptedResponse())
+    retry = client.post("/api/auth/resend-verification", json={"email": email})
+    assert retry.status_code == 200
+
+    db = SessionLocal()
+    token = db.query(AuthSecurityToken).filter(
+        AuthSecurityToken.email == email,
+        AuthSecurityToken.token_type == "email_verification",
+    ).one()
+    token.created_at = datetime.utcnow() - timedelta(seconds=61)
+    db.commit()
+    db.close()
+
+    monkeypatch.setattr(email_module, "urlopen", reject_request)
+    resend = client.post("/api/auth/resend-verification", json={"email": email})
+    assert resend.status_code == 503
+    assert "verified custom domain" in resend.json()["detail"]
 
 
 def test_failed_registration_email_leaves_account_retryable(monkeypatch):

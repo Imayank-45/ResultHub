@@ -104,10 +104,12 @@ def test_signup_login_logout_duplicate_password_and_user_isolation(auth_client):
         json={"email": "first@example.com", "password": password},
     ).status_code == 200
 
-    assert client.post(
+    duplicate_signup = client.post(
         "/api/auth/register",
         json={"name": "Duplicate User", "email": "FIRST@example.com", "password": password},
-    ).status_code == 400
+    )
+    assert duplicate_signup.status_code == 200
+    assert duplicate_signup.json() == first_signup.json()
     assert client.post(
         "/api/auth/login",
         json={"email": "first@example.com", "password": "WrongPassword123!"},
